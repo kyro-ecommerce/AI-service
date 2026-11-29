@@ -78,6 +78,11 @@ RATE_LIMIT_TRUST_PROXY_HEADERS = os.getenv(
 ).lower() in {"1", "true", "yes"}
 
 CATALOG_SERVICE_URL = os.getenv("CATALOG_SERVICE_URL", "http://localhost:8080")
+AUTO_BOOTSTRAP_CATALOG = os.getenv("AUTO_BOOTSTRAP_CATALOG", "false").lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 # Shared only between trusted backend services. User-facing clients must never
 # receive this value.

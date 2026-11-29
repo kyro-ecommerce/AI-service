@@ -7,12 +7,13 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import Request
 
-from app.core.config import EMBEDDING_WARMUP, RUN_EVENT_CONSUMER_IN_API
+from app.core.config import AUTO_BOOTSTRAP_CATALOG, EMBEDDING_WARMUP, RUN_EVENT_CONSUMER_IN_API
 from app.routes.chat import router as chat_router
 from app.routes.health import router as health_router
 from app.routes.products import router as products_router
 from app.routes.recommendations import router as recommendations_router
 from app.routes.search import router as search_router
+from app.services.catalog_bootstrap import bootstrap_catalog_on_startup
 from app.services.event_consumer import start_event_consumer_loop
 
 
@@ -41,7 +42,16 @@ async def lifespan(app: FastAPI):
     )
     app.state.http_client = httpx.AsyncClient(timeout=15.0)
     warmup_task = asyncio.create_task(asyncio.to_thread(_warm_encoder)) if EMBEDDING_WARMUP else None
+    bootstrap_task = (
+        asyncio.create_task(bootstrap_catalog_on_startup()) if AUTO_BOOTSTRAP_CATALOG else None
+    )
     yield
+    if bootstrap_task is not None and not bootstrap_task.done():
+        bootstrap_task.cancel()
+        try:
+            await bootstrap_task
+        except asyncio.CancelledError:
+            pass
     if warmup_task is not None and not warmup_task.done():
         warmup_task.cancel()
     await app.state.http_client.aclose()

@@ -107,3 +107,27 @@ def sync_product_from_backend(
         "title": product.title,
     }
 
+
+@router.post("/products/sync-backend-all")
+def sync_all_products_from_backend(
+    only_missing: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    _authorized: None = Depends(require_internal_request),
+):
+    from app.services.backend_sync import CatalogServiceError
+    from app.services.catalog_bootstrap import sync_backend_catalog
+
+    try:
+        summary = sync_backend_catalog(db, only_missing=only_missing)
+    except CatalogServiceError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Catalog Service is unavailable or returned an invalid product list",
+        ) from exc
+
+    return {
+        "message": "Backend catalog synchronization completed",
+        "only_missing": only_missing,
+        **summary,
+    }
+
