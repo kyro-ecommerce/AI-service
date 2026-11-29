@@ -8,6 +8,7 @@ on:
       - "migrations/**"
       - "scripts/**"
       - "tools/**"
+      - "Dockerfile"
       - "requirements*.txt"
       - "pyproject.toml"
       - "pytest.ini"
@@ -20,6 +21,7 @@ on:
       - "migrations/**"
       - "scripts/**"
       - "tools/**"
+      - "Dockerfile"
       - "requirements*.txt"
       - "pyproject.toml"
       - "pytest.ini"
@@ -118,3 +120,4 @@ jobs:
           name: ai-service-coverage
           path: artifacts/coverage/coverage.xml
           if-no-files-found: warn
+
