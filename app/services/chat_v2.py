@@ -6,9 +6,8 @@ One pipeline serves ``/chat`` and ``/chat/stream``:
 2. understand the turn (parser, optional LLM) and update the slot state;
 3. call a recommendation tool for the intent (search, similar, accessories,
    compare, product question);
-4. emit the product cards first, then the answer: LLM prose streamed sentence
-   by sentence, each sentence checked so links and prices match the cards,
-   with a deterministic answer when the LLM is unavailable;
+4. emit the product cards first, then verified LLM prose and any price quotes
+   rendered by the backend, with a deterministic answer when the LLM is unavailable;
 5. save state, log the turn and the served list.
 """
 
@@ -27,10 +26,12 @@ from app.core.privacy import redact_pii
 from app.core.taxonomy import fold
 from app.repositories import conversation_repository as conversations
 from app.schemas.chat import ChatResponse, RecommendedProductSummary, RecommendedVariantSummary
+from app.schemas.consultation import ConsultationRequirements
 from app.schemas.conversation import ConversationState, TurnInterpretation, apply_update
 from app.schemas.product import Product
 from app.services import chat_tools, llm_client, recommendation_tracking
-from app.services.chat_nlu import interpret_turn
+from app.services.catalog_variant import VARIANT_SNAPSHOT_KEY, VariantEligibility, evaluate_product_variants
+from app.services.chat_nlu import asks_product_price, interpret_turn
 # Module reference (not names) so the catalog loader can be swapped at runtime/tests.
 from app.services import chat_common
 
@@ -49,7 +50,8 @@ SYSTEM_PROMPT = (
     "tự nhiên, ngắn gọn (3-6 câu).\n"
     "- Chỉ dùng DỮ KIỆN bên dưới; không thêm sản phẩm, thông số hay giá khác.\n"
     "- Khi nhắc sản phẩm, viết [Tên sản phẩm](/product/ID).\n"
-    "- Nếu nêu giá thì dùng đúng giá trong dữ kiện.\n"
+    "- Hệ thống hiển thị giá từ catalog. Không tự viết số tiền, khoảng giá, mức chênh lệch "
+    "hoặc lặp số tiền ngân sách trong phần giải thích.\n"
     "- Giải thích ngắn vì sao từng sản phẩm hợp với nhu cầu; có thể kết thúc bằng một câu hỏi "
     "giúp thu hẹp lựa chọn.\n"
     "- KHÔNG khẳng định thuộc tính mà dữ kiện không ghi (pin, trọng lượng/mỏng nhẹ, chống ồn, "
@@ -68,6 +70,7 @@ class TurnPlan:
     reasons: dict[int, list[str]] = field(default_factory=dict)
     facts: str = ""                 # context for the LLM; empty = no LLM prose
     fallback: str = ""              # deterministic answer
+    price_summary: str = ""         # deterministic comparison prices after LLM prose
     suffix: str = ""                # deterministic text appended after prose
     recommendation_id: str | None = None
     model_version: str | None = None
@@ -122,7 +125,7 @@ def _facts(plan: TurnPlan) -> str:
         label = plan.positions[index - 1] if len(plan.positions) >= index else index
         lines.append(
             f"{label}. [{product.title}](/product/{product.product_id}) | Hãng: {product.brand or 'chưa rõ'}"
-            f" | Giá: {_fmt_money(_price(product))}" + (f" | {specs}" if specs else "")
+            + (f" | {specs}" if specs else "")
             + (f" | Lý do khớp: {why}" if why else "")
         )
     conditions = ", ".join(plan.state.chips()) or "chưa có"
@@ -143,10 +146,16 @@ def _facts(plan: TurnPlan) -> str:
 def _list_answer(plan: TurnPlan, intro: str) -> str:
     rows = [intro]
     for index, product in enumerate(plan.products, start=1):
-        specs = _spec_line(product, plan.matched_variants.get(product.product_id))
+        variants = plan.matched_variants.get(product.product_id)
+        specs = _spec_line(product, variants)
         why = ", ".join(plan.reasons.get(product.product_id, []))
+        position = plan.positions[index - 1] if plan.positions else index
+        price = _fmt_money(_price(product))
+        if plan.positions and not variants and VARIANT_SNAPSHOT_KEY in (product.specs or {}):
+            price = f"giá tham khảo theo sản phẩm: {price}"
+            why = "Bạn có thể chọn cấu hình để xem giá theo SKU."
         rows.append(
-            f"{index}. [{product.title}](/product/{product.product_id}) - {_fmt_money(_price(product))}"
+            f"{position}. [{product.title}](/product/{product.product_id}) - {price}"
             + (f" ({specs})" if specs else "") + (f" - {why}" if why else "")
         )
     return "\n".join(rows)
@@ -266,23 +275,76 @@ def _accessories(plan: TurnPlan, catalog_list: list[Product], catalog: dict[int,
     plan.fallback = _list_answer(plan, f"Phụ kiện có thể dùng kèm {target.title} (chưa xác nhận tương thích):")
 
 
+def _current_variant(product: Product, variant_id: int, message: str) -> VariantEligibility | None:
+    try:
+        rows = evaluate_product_variants(
+            ConsultationRequirements(raw_query=message), product, policy="catalog_name_claims",
+        )
+    except ValueError:
+        logger.warning("Could not read SKU snapshot for chat product %s", product.product_id)
+        return None
+    return next(
+        (row for row in rows if row.variant_id == variant_id and row.active and (row.sale_price_vnd or row.price_vnd)),
+        None,
+    )
+
+
 def _compare_or_question(plan: TurnPlan, catalog: dict[int, Product], message: str) -> None:
     shown = plan.state.last_shown_ids
     refs = plan.interpretation.references
-    if plan.interpretation.intent == "compare":
+    comparing = plan.interpretation.intent == "compare"
+    price_question = not comparing and asks_product_price(message)
+    if price_question and not refs and len(shown) > 1:
+        plan.fallback = "Bạn muốn xem giá của mẫu số mấy trong danh sách vừa gợi ý?"
+        return
+    if comparing:
         positions = refs if len(refs) >= 2 else list(range(1, min(len(shown), 2) + 1))
+    elif price_question:
+        positions = refs or [1]
     else:
         positions = refs[:1] or [1]
-    valid = [p for p in positions if 1 <= p <= len(shown) and shown[p - 1] in catalog]
-    products = [catalog[shown[p - 1]] for p in valid]
-    plan.positions = valid
-    if not products:
+
+    unavailable = []
+    missing = [position for position in refs if not 1 <= position <= len(shown)]
+    for position in dict.fromkeys(p for p in positions if 1 <= p <= len(shown)):
+        product_id = shown[position - 1]
+        product = catalog.get(product_id)
+        if product is None or not product.is_active:
+            unavailable.append(position)
+            continue
+        variant_id = plan.state.last_shown_variant_ids.get(product_id)
+        if variant_id is not None:
+            variant = _current_variant(product, variant_id, message)
+            if variant is None:
+                unavailable.append(position)
+                continue
+            product = product.model_copy(update={
+                "original_price": variant.price_vnd, "discounted_price": variant.sale_price_vnd,
+            })
+            plan.matched_variants[product_id] = [variant]
+        plan.products.append(product)
+        plan.positions.append(position)
+
+    if unavailable:
+        items = ", ".join(str(position) for position in unavailable)
+        plan.suffix = f"Chưa thể xác nhận giá của cấu hình ở vị trí {items}. Bạn có thể chọn lại mẫu khác."
+    if missing:
+        items = ", ".join(str(position) for position in missing)
+        note = f"Danh sách vừa gợi ý không có mẫu ở vị trí {items}. Bạn có thể chọn một mẫu trong danh sách."
+        plan.suffix = f"{plan.suffix}\n{note}" if plan.suffix else note
+    if not plan.products:
+        if plan.suffix:
+            plan.fallback, plan.suffix = plan.suffix, ""
+            return
         plan.fallback = "Bạn đang hỏi về sản phẩm nào? Hãy tìm sản phẩm trước rồi hỏi tiếp nhé."
         return
-    plan.products = products
-    if plan.interpretation.intent == "compare":
-        plan.llm_task = "So sánh các sản phẩm theo dữ kiện (giá, cấu hình, hãng); nêu điểm khác biệt chính."
+    if comparing:
+        if len(plan.products) > 1:
+            plan.llm_task = "So sánh cấu hình và hãng của các sản phẩm theo dữ kiện, nêu điểm khác biệt chính."
+            plan.price_summary = _list_answer(plan, "Giá theo catalog:")
         plan.fallback = _list_answer(plan, "So sánh theo dữ kiện trong catalog:")
+    elif price_question:
+        plan.fallback = _list_answer(plan, "Giá theo catalog:")
     else:
         plan.llm_task = (
             "Trả lời trực tiếp câu hỏi của khách về sản phẩm được hỏi, chỉ dựa trên dữ kiện; "
@@ -316,27 +378,16 @@ def wrong_count(sentence: str, plan: TurnPlan) -> bool:
         if value != len(plan.products):
             return True
     return False
-_PRICE = re.compile(r"(\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d+)?)\s*(triệu|tr\b|củ|vnđ|vnd|đồng|đ\b)", re.IGNORECASE)
 
 
-def _allowed_prices(plan: TurnPlan) -> set[int]:
-    prices = {_price(p) for p in plan.products}
-    # The customer's own budget figures may be repeated back.
-    prices |= {v for v in (plan.state.budget_min, plan.state.budget_max, plan.state.budget_target) if v}
-    for rows in plan.matched_variants.values():
-        for row in rows:
-            prices |= {int(getattr(row, "price_vnd", 0) or 0), int(getattr(row, "sale_price_vnd", 0) or 0)}
-    return {p for p in prices if p > 0}
-
-
-def _price_value(number: str, unit: str) -> int | None:
-    unit = unit.lower()
-    try:
-        if unit in {"triệu", "tr", "củ"}:
-            return int(float(number.replace(",", ".")) * 1_000_000)
-        return int(number.replace(".", "").replace(",", ""))
-    except ValueError:
-        return None
+_NUMBER_WORD = r"(?:mot|hai|ba|bon|tu|nam|lam|sau|bay|tam|chin|muoi|tram|ruoi)"
+_MONEY_TEXT = re.compile(
+    rf"\b(?:\d+(?:[.,]\d+)*|{_NUMBER_WORD})\s*(?:trieu\b|tr(?=\b|\d)|cu\b|nghin\b|ngan\b|vnd\b|usd\b|₫)"
+    r"|\b\d{2,}(?:[.,]\d+)*\s*(?:k|d)\b|(?:₫|\$)\s*\d|\b\d{1,3}(?:[., ]\d{3}){2,}\b"
+    rf"|(?<!danh )\bgia\b(?:\s+(?:ban|niem yet|khuyen mai|chi|la|khoang|tam|tu|duoi|tren|con))*"
+    rf"(?:\s*:\s*$|\s*:?\s*(?:\d|{_NUMBER_WORD}\b))"
+)
+_DONG_CURRENCY = re.compile(r"\bđồng\b(?!\s+(?:hồ|bộ|thời|ý|nhất|nghĩa)\b)")
 
 
 # Attribute claims and the catalog terms that can support them (folded text).
@@ -383,19 +434,14 @@ def unsupported_claim(sentence: str, plan: TurnPlan) -> bool:
 
 
 def sentence_ok(sentence: str, plan: TurnPlan) -> bool:
-    """A sentence may only link shown products, quote their prices (1% tolerance),
-    claim attributes the catalog facts support and state the shown card count."""
+    """Verify LLM prose before streaming. Price quotes come from the backend."""
     if unsupported_claim(sentence, plan) or wrong_count(sentence, plan):
         return False
     allowed_ids = {p.product_id for p in plan.products}
     if any(int(pid) not in allowed_ids for pid in _LINK.findall(sentence)):
         return False
-    prices = _allowed_prices(plan)
-    for number, unit in _PRICE.findall(sentence):
-        value = _price_value(number, unit)
-        if value is None or not any(abs(value - p) <= max(p * 0.01, 50_000) for p in prices):
-            return False
-    return True
+    prose = _DONG_CURRENCY.sub("vnd", _LINK.sub("", sentence.lower()))
+    return _MONEY_TEXT.search(fold(prose)) is None
 
 
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
@@ -481,6 +527,7 @@ async def prepare_turn(
         plan.recommendation_id, plan.model_version = tracked.recommendation_id, tracked.model_version
         plan.state = plan.state.model_copy(update={
             "last_shown_ids": [p.product_id for p in plan.products],
+            "last_shown_variant_ids": {pid: rows[0].variant_id for pid, rows in plan.matched_variants.items() if rows},
             "last_recommendation_id": plan.recommendation_id,
         })
     plan.state = plan.state.model_copy(update={"turns": plan.state.turns + 1})
@@ -538,6 +585,8 @@ async def answer_chunks(
             logger.warning("Chat prose stream failed (%s)", type(exc).__name__)
     if not produced:
         yield plan.fallback
+    elif plan.price_summary:
+        yield "\n\n" + plan.price_summary
     if plan.suffix:
         yield "\n\n" + plan.suffix
 

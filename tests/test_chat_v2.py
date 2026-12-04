@@ -75,6 +75,25 @@ def test_references_compare_and_product_questions_use_last_shown():
     assert compare.intent == "compare" and ids(compare) == shown[:2]
 
 
+def test_price_question_only_quotes_the_requested_positions():
+    first = turn("laptop dưới 20 triệu RAM 16GB")
+    unclear = turn("Giá bao nhiêu?", first.conversation_id)
+    absent = turn("Cái thứ 3 giá bao nhiêu?", first.conversation_id)
+    specific = turn("Giá cái 2 và cái 1?", first.conversation_id)
+
+    assert not ids(unclear) and "mẫu số mấy" in unclear.reply
+    assert not ids(absent) and "không có mẫu ở vị trí 3" in absent.reply
+    assert ids(specific) == ids(first)[::-1]
+
+
+def test_llm_cannot_override_explicit_comparison_positions():
+    message = "So sánh cái 2 và cái 3"
+    parsed = parse_turn(message, ConversationState(last_shown_ids=[1, 2, 3]))
+    result = _validated_llm_update({"intent": "recommend", "references": [1, 2]}, message, parsed, shown=3)
+
+    assert result.intent == "compare" and result.references == [2, 3]
+
+
 def test_cheaper_and_alternatives_follow_up():
     # Rule B3: a bare "rẻ hơn" caps the budget at 85 % of the average shown price.
     first = turn("laptop RAM 16GB")
@@ -140,10 +159,19 @@ def _plan(products):
 
 def test_sentences_with_unknown_links_or_prices_are_dropped():
     plan = _plan(CATALOG[:2])
-    assert chat_v2.sentence_ok("[Dell](/product/1) giá 18.000.000 VNĐ.", plan)
-    assert chat_v2.sentence_ok("Máy này khoảng 18 triệu.", plan)
+    assert chat_v2.sentence_ok("[Dell](/product/1) có RAM 16GB.", plan)
+    assert chat_v2.sentence_ok("Bạn có muốn tìm một đồng hồ?", plan)
+    assert not chat_v2.sentence_ok("[Dell](/product/1) giá 18.000.000 VNĐ.", plan)
+    assert not chat_v2.sentence_ok("Máy này khoảng 18 triệu.", plan)
     assert not chat_v2.sentence_ok("Xem thêm [Mac](/product/4).", plan)
     assert not chat_v2.sentence_ok("Giá chỉ 9 triệu.", plan)
+    assert not chat_v2.sentence_ok("[Dell](/product/1) có giá:", plan)
+
+
+@pytest.mark.parametrize("price", ["19,5 triệu", "19tr500", "19500000₫", "19.500.000 đồng", "mười chín triệu", "19500000"])
+def test_llm_cannot_assign_another_products_price(price):
+    plan = _plan(CATALOG[:2])
+    assert not chat_v2.sentence_ok(f"[Dell](/product/1) giá {price}.", plan)
 
 
 def test_verified_stream_keeps_good_sentences_and_drops_invented_ones():
@@ -160,7 +188,8 @@ def test_verified_stream_keeps_good_sentences_and_drops_invented_ones():
     assert "RAM 16GB" in text and "Bạn cần thêm gì" in text and "9 triệu" not in text
 
 
-def test_llm_prose_is_used_when_provider_streams(monkeypatch):
+@pytest.mark.parametrize("path", ["/chat", "/chat/stream"])
+def test_llm_prose_is_used_and_money_is_filtered_for_both_apis(monkeypatch, path):
     class StreamingLLM:
         @staticmethod
         def configured_provider():
@@ -170,11 +199,23 @@ def test_llm_prose_is_used_when_provider_streams(monkeypatch):
         async def stream_text(system, user, **kwargs):
             assert "DỮ KIỆN" in system and "/product/" in system
             yield "Mình gợi ý [Laptop Asus Vivobook 16GB](/product/2). "
-            yield "Giá 1 triệu."                     # invented price: dropped
+            yield "[Laptop Dell Inspiron 16GB](/product/1) có giá 19,5 tri"
+            yield "ệu. "
+            yield "[Laptop Asus Vivobook 16GB](/product/2) có giá 20 triệu."
 
     monkeypatch.setattr(chat_v2, "llm_client", StreamingLLM)
-    response = turn("laptop dưới 20 triệu")
-    assert response.reply.startswith("Mình gợi ý") and "1 triệu" not in response.reply
+    with TestClient(app) as client:
+        response = client.post("/api/v1/ai" + path, json={"message": "laptop dưới 20 triệu RAM 16GB"})
+    assert response.status_code == 200
+    if path.endswith("/stream"):
+        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        cards = frames[0]["recommended_products"]
+        reply = "".join(frame["content"] for frame in frames if frame["type"] == "chunk")
+    else:
+        cards = response.json()["recommended_products"]
+        reply = response.json()["reply"]
+    assert reply.strip() == "Mình gợi ý [Laptop Asus Vivobook 16GB](/product/2)."
+    assert {card["product_id"]: card["minSalePrice"] for card in cards} == {1: 18_000_000, 2: 19_500_000}
 
 
 # ------------------------------------------------------------ SSE contract
@@ -228,10 +269,11 @@ def test_reference_question_with_attribute_word_is_a_product_question():
     assert "laptop" in question.conditions and "monitor" not in question.conditions
 
 
-def test_budget_figures_from_the_customer_are_not_flagged():
+def test_budget_figures_stay_in_conditions_and_out_of_llm_price_prose():
     plan = _plan([])
     plan.state = ConversationState(budget_max=20_000_000)
-    assert chat_v2.sentence_ok("Chưa có mẫu nào dưới 20 triệu.", plan)
+    assert not chat_v2.sentence_ok("Chưa có mẫu nào dưới 20 triệu.", plan)
+    assert plan.state.chips() == ["≤ 20tr"]
 
 
 def test_question_facts_name_the_position_in_the_previous_list():

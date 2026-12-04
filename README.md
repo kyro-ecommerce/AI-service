@@ -84,8 +84,10 @@ Embedding provenance integration and the Docker model-preload layer are unfinish
    then ranking by semantic vectors, user profile, recent popularity and
    soft-preference matches, with brand diversification; or similar /
    accessories / compare / product facts;
-4. stream product cards first, then LLM prose sentence by sentence; sentences
-   with links or prices that do not match the cards are dropped, and a
+4. stream product cards first, then check LLM prose sentence by sentence.
+   The backend writes price quotes from the card's catalog entry and answers
+   directly when the customer asks for a price. Follow-ups use the latest
+   catalog price for the SKU shown in the previous recommendation. A
    deterministic answer is used when the LLM is unavailable.
 
 Business rules (group B):

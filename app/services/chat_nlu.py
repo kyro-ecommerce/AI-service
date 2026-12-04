@@ -41,7 +41,7 @@ _LOWER = re.compile(rf"\b(?:tren|toi thieu|it nhat|tu|>)\s*{_NUMBER}\s*{_MONEY_U
 _CAPACITY = re.compile(r"\b(ram|rom|ssd|bo nho|o cung)?\s*(\d+)\s*(gb|tb)\b(?:\s*(ram|ssd|rom))?")
 _ORDINAL_WORDS = {"mot": 1, "nhat": 1, "dau": 1, "dau tien": 1, "hai": 2, "ba": 3, "bon": 4, "tu": 4}
 _REFERENCE = re.compile(
-    r"\b(?:cai|con|mau|san pham|may|so|lua chon)\s*(?:thu|so)?\s*(\d|dau tien|dau|mot|hai|ba|bon|nhat)\b"
+    r"\b(?:cai|con|mau|san pham|may|so|lua chon)\s*(?:thu|so)?\s*(\d{1,3}|dau tien|dau|mot|hai|ba|bon|nhat)\b"
 )
 _EXCLUDE = re.compile(r"\b(?:khong lay|khong muon|khong thich|dung|tru|ngoai tru|bo|khong)\s+(?:hang\s+)?(\w+)")
 _SOFT_TERMS = {
@@ -63,6 +63,13 @@ _COMPARE = re.compile(r"\bso sanh\b|\bkhac nhau\b|\bhon kem\b")
 _SIMILAR = re.compile(r"\b(?:tuong tu|giong)\b")
 _ACCESSORY = re.compile(r"\b(?:phu kien|di kem|mua kem|dung kem|can mua gi them|mua them gi)\b")
 _QUESTION = re.compile(r"\b(?:bao nhieu|the nao|ra sao|co .{1,30} khong|thong so|cau hinh|nang khong|nang bao)\b|\?")
+_PRICE_QUESTION = re.compile(
+    r"(?<!danh )(?<!dang )\bgia\b(?! tri\b)|\b(?:bao nhieu tien|bao tien|may tien|may trieu)\b"
+)
+
+
+def asks_product_price(message: str) -> bool:
+    return bool(_PRICE_QUESTION.search(" ".join(fold(message).split())))
 
 
 # ---------------------------------------------------------------- parser layer
@@ -139,13 +146,13 @@ def _brands(message: str, folded: str, update: StateUpdate, catalog_brands: set[
     update.brands_preferred = sorted(preferred)
 
 
-def references(folded: str, shown: int) -> list[int]:
+def references(folded: str, shown: int, *, include_out_of_range: bool = False) -> list[int]:
     refs = []
     for token in _REFERENCE.findall(folded):
         position = int(token) if token.isdigit() else _ORDINAL_WORDS.get(token)
-        if position and 1 <= position <= max(shown, 1) and position not in refs:
+        if position is not None and (include_out_of_range or 1 <= position <= max(shown, 1)) and position not in refs:
             refs.append(position)
-    if re.search(r"\b(?:cai|con|mau)\s+cuoi\b", folded) and shown:
+    if re.search(r"\b(?:cai|con|mau)\s+cuoi\b", folded) and shown and shown not in refs:
         refs.append(shown)
     return refs[:4]
 
@@ -183,6 +190,8 @@ def parse_turn(
     refs = references(folded, len(state.last_shown_ids))
     cheaper = bool(_CHEAPER.search(folded))
     alternatives = bool(_ALTERNATIVES.search(folded))
+    price_question = not cheaper and not alternatives and asks_product_price(message)
+    price_refs = references(folded, len(state.last_shown_ids), include_out_of_range=True) if price_question else []
     new_slots = any(
         getattr(update, name) for name in
         ("category", "budget_min", "budget_max", "budget_target", "ram_min", "storage_min",
@@ -195,6 +204,10 @@ def parse_turn(
         intent = "accessories_for"
     elif _SIMILAR.search(folded) and refs:
         intent = "similar_to"
+    elif price_question and (price_refs or (state.last_shown_ids and not new_slots)):
+        intent = "product_question"
+        update = StateUpdate()
+        refs = price_refs
     elif refs and not cheaper and _QUESTION.search(folded) and not (
         update.budget_min or update.budget_max or update.budget_target
         or update.brands_include or update.brands_preferred or update.brands_exclude
@@ -286,9 +299,9 @@ def _validated_llm_update(raw: dict, message: str, parsed: TurnInterpretation, s
 
     refs = [r for r in raw.get("references") or [] if isinstance(r, int) and 1 <= r <= shown] or parsed.references
     intent = raw.get("intent") if raw.get("intent") in _LLM_SCHEMA["properties"]["intent"]["enum"] else parsed.intent
-    # Parser-detected control intents win (reset/greeting/policy are bounded).
-    if parsed.intent in {"reset", "greeting", "policy"}:
+    if parsed.intent in {"reset", "greeting", "policy", "compare", "product_question"}:
         intent = parsed.intent
+        refs = parsed.references or refs
     if intent in {"compare", "similar_to", "product_question"} and not refs and not shown:
         intent = parsed.intent
     return TurnInterpretation(
@@ -311,13 +324,15 @@ async def interpret_turn(
     http_client: httpx.AsyncClient | None = None,
 ) -> TurnInterpretation:
     parsed = parse_turn(message, state, catalog_brands=catalog_brands)
-    if parsed.intent in {"reset", "greeting", "policy"} or llm_client.configured_provider() is None:
+    if parsed.intent in {"reset", "greeting", "policy"} or (
+        parsed.intent == "product_question" and asks_product_price(message)
+    ) or llm_client.configured_provider() is None:
         return parsed
     remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0.5:
         return parsed
     payload = {
-        "state": state.model_dump(exclude={"last_recommendation_id", "turns"}),
+        "state": state.model_dump(exclude={"last_recommendation_id", "last_shown_variant_ids", "turns"}),
         "products_shown": len(state.last_shown_ids),
         "recent_turns": [{"role": r, "text": redact_pii(t)[:300]} for r, t in history[-4:]],
         "message": redact_pii(message),

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.repositories.product_repository import CatalogUnavailableError
+from app.schemas.conversation import ConversationState
 from app.schemas.product import Product
 from app.services import chat_common, chat_v2
 from app.services.catalog_variant import VARIANT_SNAPSHOT_KEY
@@ -51,9 +52,9 @@ def catalog(monkeypatch):
     FAKE_CONVERSATIONS.clear()
 
 
-def chat(message, limit=4):
+def chat(message, limit=4, conversation_id=None):
     return asyncio.run(chat_v2.process_turn(
-        message, conversation_id=None, user_id=0, session_id="s-guard", limit=limit,
+        message, conversation_id=conversation_id, user_id=0, session_id="s-guard", limit=limit,
     ))
 
 
@@ -72,6 +73,112 @@ def test_one_card_per_product_priced_from_the_cheapest_matching_sku(catalog):
     assert (card.original_price, card.discounted_price, card.minSalePrice) == (28_000_000, 25_000_000, 25_000_000)
     assert original.original_price == 19_000_000          # snapshot not mutated
     assert all(v.verified is False for v in card.matched_variants)
+
+
+def test_price_follow_up_uses_current_price_of_previously_shown_sku_on_both_apis(catalog):
+    product = sku_product()
+    catalog.append(product)
+    with TestClient(app) as client:
+        payload = {"message": SKU_QUERY, "session_id": "s-sku-follow-up"}
+        first = client.post("/api/v1/ai/chat", json=payload).json()
+        assert first["recommended_products"][0]["minSalePrice"] == 25_000_000
+
+        stored = FAKE_CONVERSATIONS[first["conversation_id"]]
+        stored["state"] = ConversationState.model_validate_json(stored["state"].model_dump_json())
+        assert stored["state"].last_shown_variant_ids == {101: 202}
+
+        product.specs[VARIANT_SNAPSHOT_KEY][1].update(price_vnd=33_000_000, sale_price_vnd=31_000_000)
+        follow_up = dict(payload, message="Cái thứ nhất giá bao nhiêu?", conversation_id=first["conversation_id"])
+        response = client.post("/api/v1/ai/chat", json=follow_up).json()
+        stream = client.post("/api/v1/ai/chat/stream", json=follow_up)
+
+    card = response["recommended_products"][0]
+    assert response["intent"] == "product_question"
+    assert card["minSalePrice"] == 31_000_000
+    assert [row["variant_id"] for row in card["matched_variants"]] == [202]
+    assert "31.000.000 VNĐ" in response["reply"] and "FIXTURE-16GB" in response["reply"]
+    assert "19.000.000" not in response["reply"] and "25.000.000" not in response["reply"]
+    frames = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
+    assert frames[0]["recommended_products"] == [card]
+    assert "".join(frame["content"] for frame in frames if frame["type"] == "chunk") == response["reply"]
+
+
+@pytest.mark.parametrize("change", ["removed", "inactive", "unpriced"])
+def test_missing_sku_price_never_falls_back_to_the_parent(catalog, change):
+    product = sku_product()
+    catalog.append(product)
+    first = chat(SKU_QUERY)
+    rows = product.specs[VARIANT_SNAPSHOT_KEY]
+    if change == "removed":
+        rows.pop(1)
+    elif change == "inactive":
+        rows[1]["active"] = False
+    else:
+        rows[1].update(price_vnd=0, sale_price_vnd=0)
+
+    follow_up = chat("Giá bao nhiêu?", conversation_id=first.conversation_id)
+
+    assert follow_up.intent == "product_question"
+    assert follow_up.recommended_products == []
+    assert "Chưa thể xác nhận giá" in follow_up.reply and "chọn lại" in follow_up.reply
+    assert "VNĐ" not in follow_up.reply
+
+
+def test_legacy_conversation_quotes_product_price_as_reference(catalog):
+    catalog.append(sku_product())
+    first = chat(SKU_QUERY)
+    row = FAKE_CONVERSATIONS[first.conversation_id]
+    row["state"] = ConversationState.model_validate(row["state"].model_dump(exclude={"last_shown_variant_ids"}))
+
+    follow_up = chat("Giá cái 1?", conversation_id=first.conversation_id)
+
+    assert follow_up.recommended_products[0].minSalePrice == 19_000_000
+    assert "giá tham khảo theo sản phẩm: 19.000.000 VNĐ" in follow_up.reply
+    assert "chọn cấu hình" in follow_up.reply and "FIXTURE-16GB" not in follow_up.reply
+
+
+@pytest.mark.parametrize("llm_fails", [False, True])
+def test_comparison_renders_each_products_price_once(catalog, monkeypatch, llm_fails):
+    class StreamingLLM:
+        @staticmethod
+        def configured_provider():
+            return "gemini"
+
+        @staticmethod
+        async def stream_text(*args, **kwargs):
+            yield "[Fixture laptop with SKUs](/product/101) có giá 18 triệu. "
+            if llm_fails:
+                raise RuntimeError("provider unavailable")
+            yield "Hai mẫu có RAM 16GB."
+
+    catalog.extend([sku_product(), plain(1)])
+    first = chat(SKU_QUERY)
+    monkeypatch.setattr(chat_v2, "llm_client", StreamingLLM)
+
+    comparison = chat("So sánh cái 1 và cái 2", conversation_id=first.conversation_id)
+
+    assert ids(comparison) == ids(first)
+    assert "(RAM 16GB, bộ nhớ 1000GB, SKU FIXTURE-16GB)" in comparison.reply
+    for product_id, price in [(1, "18.000.000 VNĐ"), (101, "25.000.000 VNĐ")]:
+        assert f"](/product/{product_id}) - {price}" in comparison.reply
+        assert comparison.reply.count(price) == 1
+    assert "18 triệu" not in comparison.reply
+    assert ("Hai mẫu có RAM 16GB." in comparison.reply) is not llm_fails
+
+
+def test_comparison_omits_removed_sku_and_keeps_other_products_position(catalog):
+    product = sku_product()
+    catalog.extend([product, plain(1)])
+    first = chat(SKU_QUERY)
+    positions = {product_id: index for index, product_id in enumerate(ids(first), start=1)}
+    product.specs[VARIANT_SNAPSHOT_KEY].pop(1)
+
+    comparison = chat("So sánh cái 1 và cái 2", conversation_id=first.conversation_id)
+
+    assert ids(comparison) == [1]
+    assert f"{positions[1]}. [Laptop fixture 1](/product/1) - 18.000.000 VNĐ" in comparison.reply
+    assert f"vị trí {positions[101]}." in comparison.reply
+    assert "19.000.000 VNĐ" not in comparison.reply
 
 
 def test_rejected_sku_price_never_qualifies_the_parent(catalog):

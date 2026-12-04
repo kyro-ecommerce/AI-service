@@ -62,6 +62,7 @@ class ConversationState(BaseModel):
     usage: str | None = Field(default=None, max_length=120)
     soft_preferences: list[str] = Field(default_factory=list, max_length=MAX_TEXT_ITEMS)
     last_shown_ids: list[int] = Field(default_factory=list, max_length=10)
+    last_shown_variant_ids: dict[int, int] = Field(default_factory=dict)
     last_recommendation_id: str | None = None
     turns: int = 0
 

@@ -78,9 +78,9 @@ Mỗi lượt chat đi qua các bước:
      tiêu và hãng ưu tiên;
    - đa dạng hoá theo hãng.
    Hoặc dùng các nhánh similar / accessories / compare / product facts.
-5. Trả thẻ sản phẩm trước, rồi stream lời văn LLM từng câu. Câu có link, giá
-   hoặc thuộc tính không khớp dữ liệu sẽ bị loại. Không có LLM thì trả lời
-   tất định.
+5. Trả thẻ sản phẩm trước, rồi kiểm tra từng câu do LLM viết trước khi gửi.
+   Backend báo giá theo catalog và lưu mã SKU đại diện để tra giá khi khách
+   hỏi tiếp. Khi LLM không khả dụng, backend dùng câu trả lời theo mẫu.
 
 Quy tắc nghiệp vụ:
 - **Nhóm A:** đếm người chứ không đếm click; loại giá bất thường; không nêu
