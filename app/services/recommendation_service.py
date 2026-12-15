@@ -208,19 +208,19 @@ def recommend_personalized_products(
     limit: int = 5,
     db: Session | None = None,
 ) -> RecommendationResponse:
-    """Two-Stage Adaptive Personalized Recommendation Pipeline based on recent interaction history & Collaborative Filtering."""
+    """Rank by collaborative signals when available, then fall back to the live profile."""
     from app.services.recommendation.collaborative import load_user_item_model
 
     candidates = retrieve_candidates_for_trending(products=recommendable(products), limit=None)
+    candidate_ids = {product.product_id for product in candidates}
+    actor = f"user:{user_id}"
     model = load_user_item_model()
-    if model is not None:
+    if model is not None and (cf_scores := model.collaborative_scores(actor, candidate_ids)):
         from app.schemas.recommendation import RecommendationItem
 
         catalog = {product.product_id: product for product in candidates}
-        actor = f"user:{user_id}"
-        ranked = model.rank(actor, set(catalog), limit, hybrid=True)
-        cf_scores = model.collaborative_scores(actor, set(catalog))
-        ranking_scores = model.scores(actor, set(catalog), hybrid=True)
+        ranked = model.rank(actor, candidate_ids, limit, hybrid=True)
+        ranking_scores = model.scores(actor, candidate_ids, hybrid=True)
         items = [
             RecommendationItem(
                 product_id=product_id,
@@ -242,17 +242,16 @@ def recommend_personalized_products(
         ]
         return RecommendationResponse(
             target_product_id=user_id,
-            strategy="hybrid_item_knn_popularity" if cf_scores else "user_item_popularity_fallback",
+            strategy="hybrid_item_knn_popularity",
             recommendations=items,
         )
 
-    # No trained artifact: affinity to the user's own recent categories/brands.
     from datetime import datetime, timezone
 
     now = datetime.now(timezone.utc)
     rows = signals.load_rows(db, now - signals.PROFILE_WINDOW, user_id=user_id)
     profile = signals.actor_profile(
-        rows, f"user:{user_id}", {p.product_id: p for p in products}, now
+        rows, actor, {p.product_id: p for p in products}, now
     )
     popularity, _ = signals.global_signals(db)
     return rerank_personalized_by_profile(user_id, candidates, profile, popularity, limit)

@@ -80,6 +80,31 @@ class PersonalizationUnitTest(unittest.TestCase):
         self.assertEqual(response.strategy, "cold_start_fallback_no_history")
         self.assertTrue(len(response.recommendations) > 0)
 
+    def test_loaded_item_knn_without_signal_uses_current_user_history(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from app.services.recommendation.signals import InteractionRow
+        from app.services.recommendation.user_item import UserItemEvent, UserItemModel
+
+        now = datetime.now(timezone.utc)
+        model = UserItemModel().fit(
+            [UserItemEvent("user:123", pid, "VIEW", now - timedelta(days=1)) for pid in (2, 3)],
+            cutoff=now,
+            catalog_ids={1, 2, 3},
+        )
+        history = [InteractionRow("user:123", 1, "VIEW", now)]
+
+        with patch("app.services.recommendation.collaborative.load_user_item_model", return_value=model):
+            with patch("app.services.recommendation.signals.load_rows", return_value=history):
+                personalized = recommend_personalized_products(self.mock_products, user_id=123)
+            with patch("app.services.recommendation.signals.load_rows", return_value=[]):
+                cold_start = recommend_personalized_products(self.mock_products, user_id=999)
+
+        self.assertEqual(personalized.strategy, "profile_affinity_v1")
+        self.assertEqual(personalized.items[0].product_id, 1)
+        self.assertEqual(cold_start.strategy, "cold_start_fallback_no_history")
+        self.assertTrue(cold_start.items)
+
     def test_chatbot_data_3day_expiry_rule(self) -> None:
         """Verify that Chatbot interactions created > 3 days ago are permanently expired and ignored."""
         from datetime import datetime, timedelta, timezone
