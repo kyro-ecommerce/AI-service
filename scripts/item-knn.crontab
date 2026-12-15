@@ -1,0 +1,3 @@
+# VPS cron in UTC: 17:05 UTC is 00:05 the next day in Vietnam.
+# For a VPS with cron in Vietnam time, change `5 17` to `5 0`.
+5 17 * * * cd "$HOME/apps/backend" && flock -n "$HOME/item-knn/retrain.lock" docker compose -f compose.yml -f compose.prod.yml run -T --rm --no-deps --pull never --user "$(id -u):$(id -g)" -e PGOPTIONS='-c default_transaction_read_only=on' -v "$HOME/item-knn:/item-knn" ai-service python - --train-candidate /item-knn/candidate.json < "$HOME/item-knn/check_item_knn_readiness.py" >> "$HOME/item-knn/retrain.log" 2>&1

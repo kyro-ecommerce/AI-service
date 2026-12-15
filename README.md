@@ -137,6 +137,26 @@ behaviour exists, and the strategy name in the response says which ran.
 
 Weights are fixed defaults, not tuned; compare strategies with the online report below.
 
+### Nightly Item-KNN candidate training
+
+Run `python -m scripts.check_item_knn_readiness` from the AI repository. The
+job counts authenticated user-product pairs for active products since the most
+recent training timestamp in the serving or candidate file. Without a model
+file it checks the available history. The default mode logs JSON only.
+
+The pilot defaults require 20 distinct user-product pairs, five users, and
+three product pairs each seen by at least two users. With `--train-candidate
+PATH`, the job trains only when all thresholds pass. The candidate file saves
+the cutoff for the next run. The serving model is outside the candidate path.
+
+For 00:05 Vietnam time, copy `scripts/check_item_knn_readiness.py` to
+`~/item-knn/` on the VPS. Add the entry from
+[`scripts/item-knn.crontab`](scripts/item-knn.crontab) using `crontab -e` for a
+user with Docker access. Use `5 17` if cron runs in UTC or `5 0` if it runs in
+Vietnam time. The job uses a one-off container from the existing AI image and
+stores `candidate.json` and `retrain.log` under `~/item-knn/`. That directory is
+mounted only for the job, so the running AI service does not load the candidate.
+
 ## Recommendation tracking (online metrics)
 
 Every recommendation response (similar, accessories, trending, personalized,
