@@ -30,9 +30,9 @@ from app.schemas.chat import ChatResponse, RecommendedProductSummary, Recommende
 from app.schemas.consultation import ConsultationRequirements
 from app.schemas.conversation import ConversationState, StateUpdate, TurnInterpretation, apply_update, start_product_topic
 from app.schemas.product import Product
-from app.services import chat_tools, llm_client, recommendation_tracking
+from app.services import chat_image, chat_tools, llm_client, recommendation_tracking
 from app.services.catalog_variant import VARIANT_SNAPSHOT_KEY, VariantEligibility, evaluate_product_variants
-from app.services.chat_nlu import asks_product_price, current_product_request, interpret_turn, product_attribute
+from app.services.chat_nlu import asks_product_price, current_product_request, interpret_turn, parse_turn, product_attribute
 from app.services.consultation_core import capacity_gb
 # Module reference (not names) so the catalog loader can be swapped at runtime/tests.
 from app.services import chat_common
@@ -631,6 +631,52 @@ async def _verified_stream(chunks: AsyncIterator[str], plan: TurnPlan) -> AsyncI
         yield buffer.strip()
 
 
+_DEVICE_NAMES = {
+    "phone": "điện thoại", "laptop": "laptop", "tablet": "máy tính bảng",
+    "keyboard": "bàn phím", "mouse": "chuột", "headphone": "tai nghe",
+    "monitor": "màn hình", "desktop": "máy tính để bàn", "accessory": "phụ kiện",
+}
+
+
+def _identify_device(
+    plan: TurnPlan, label: chat_image.DeviceLabel | None, catalog: list[Product], message: str, limit: int,
+) -> None:
+    plan.state.awaiting_device_code = True
+    ask_code = "Bạn gửi thêm mã máy hoặc ảnh rõ phần tem ghi model nhé."
+    if label is None:
+        plan.fallback = "Hiện mình chưa đọc được ảnh. Bạn thử lại hoặc nhập mã máy nhé."
+        return
+    result, exact = chat_image.match_label(label, catalog, plan.state, message)
+    device = _DEVICE_NAMES.get(plan.state.category, "")
+    if not label.logo.strip() and not label.text.strip():
+        intro = f"Ảnh có vẻ là {device}, nhưng mình chưa nhận ra hãng." if device else (
+            "Mình chưa đọc rõ hãng hoặc tên máy trong ảnh."
+        )
+        plan.fallback = f"{intro} Bạn cho mình biết hãng và mã máy hoặc gửi ảnh rõ logo, tem model nhé."
+        return
+    plan.products = list(result.candidates.values())[:min(3, limit)]
+    if not plan.products:
+        kind = device or "sản phẩm"
+        plan.fallback = f"Mình chưa tìm được {kind} khớp trong catalog Kyro. " + ask_code
+        return
+    plan.matched_variants = {
+        p.product_id: result.matched_variants[p.product_id]
+        for p in plan.products if p.product_id in result.matched_variants
+    }
+    if exact:
+        plan.state.awaiting_device_code = False
+        plan.fallback = _list_answer(plan, "Mẫu khớp trong catalog Kyro:")
+    else:
+        brands = {p.brand for p in plan.products}
+        brand = brands.pop() if len(brands) == 1 else None
+        kind = " ".join(filter(None, [device or "sản phẩm của", brand]))
+        intro = f"Đây có vẻ là {kind}." if brand else "Có nhiều mẫu phù hợp."
+        plan.fallback = (
+            f"{intro} Mình chưa xác định được chính xác model. {ask_code}\n"
+            "Bạn có thể tham khảo các mẫu dưới đây để đối chiếu."
+        )
+
+
 # ---------------------------------------------------------------- pipeline
 async def prepare_turn(
     message: str,
@@ -641,6 +687,7 @@ async def prepare_turn(
     db,
     limit: int,
     http_client: httpx.AsyncClient | None,
+    image_base64: str | None = None,
 ) -> TurnPlan:
     deadline = asyncio.get_running_loop().time() + LLM_TOTAL_BUDGET_SECONDS
     conversation, (catalog_list, source) = await asyncio.gather(
@@ -650,16 +697,32 @@ async def prepare_turn(
         asyncio.to_thread(chat_common._load_chat_catalog_snapshot),
     )
     catalog = {p.product_id: p for p in catalog_list}
-    interpretation = await interpret_turn(
-        message, conversation.state, conversation.history, deadline=deadline,
-        catalog_brands={p.brand for p in catalog_list if p.brand}, http_client=http_client,
-    )
     state = conversation.state
+    device_label = None
+    if image_base64:
+        state = ConversationState(turns=state.turns, topic_started_at=state.turns)
+        device_label = await chat_image.read_device_label(image_base64, http_client)
+        interpretation = parse_turn(message, state)
+        interpretation.intent = "recommend"
+        state = apply_update(state, interpretation.update)
+    else:
+        if state.awaiting_device_code:
+            device_label = chat_image.follow_up_label(message)
+            state = state.model_copy(update={"awaiting_device_code": False})
+        if device_label:
+            interpretation = TurnInterpretation(intent="recommend")
+        else:
+            interpretation = await interpret_turn(
+                message, state, conversation.history, deadline=deadline,
+                catalog_brands={p.brand for p in catalog_list if p.brand}, http_client=http_client,
+            )
     plan = TurnPlan(conversation, state, interpretation, source=source)
     intent = interpretation.intent
     k = max(1, min(limit, 6))
 
-    if intent == "reset":
+    if image_base64 or device_label:
+        _identify_device(plan, device_label, catalog_list, message, k)
+    elif intent == "reset":
         plan.state = ConversationState(turns=state.turns, topic_started_at=state.turns)
         plan.fallback = "Mình đã xóa các điều kiện cũ. " + ASK_CATEGORY
     elif intent == "greeting":
@@ -810,10 +873,11 @@ async def finish_turn(plan: TurnPlan, message: str, reply: str, *, user_id: int,
 async def process_turn(
     message: str, *, conversation_id: str | None, user_id: int, session_id: str | None,
     db=None, limit: int = 4, http_client: httpx.AsyncClient | None = None,
+    image_base64: str | None = None,
 ) -> ChatResponse:
     plan = await prepare_turn(
         message, conversation_id=conversation_id, user_id=user_id, session_id=session_id,
-        db=db, limit=limit, http_client=http_client,
+        db=db, limit=limit, http_client=http_client, image_base64=image_base64,
     )
     reply = "".join([chunk async for chunk in answer_chunks(plan, message, http_client)]).strip()
     await finish_turn(plan, message, reply, user_id=user_id, session_id=session_id)
@@ -833,12 +897,13 @@ async def process_turn(
 async def stream_turn(
     message: str, *, conversation_id: str | None, user_id: int, session_id: str | None,
     db=None, limit: int = 4, http_client: httpx.AsyncClient | None = None,
+    image_base64: str | None = None,
 ) -> AsyncIterator[str]:
     import json
 
     plan = await prepare_turn(
         message, conversation_id=conversation_id, user_id=user_id, session_id=session_id,
-        db=db, limit=limit, http_client=http_client,
+        db=db, limit=limit, http_client=http_client, image_base64=image_base64,
     )
     yield f"data: {json.dumps(metadata(plan), ensure_ascii=False)}\n\n"
     reply_parts = []

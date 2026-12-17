@@ -129,6 +129,7 @@ async def generate_json(
     *,
     json_schema: dict | None = None,
     max_tokens: int | None = None,
+    image_base64: str | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict | None:
     """Structured output: a JSON object, ``None`` when no provider is configured.
@@ -136,13 +137,16 @@ async def generate_json(
     The caller validates the content against the user's message.
     """
     provider = configured_provider()
-    if provider is None:
+    if provider is None or (image_base64 is not None and provider != "ollama"):
         return None
     url, headers, payload = _request(
         provider, system, user, 0.0, max_tokens or config.LLM_MAX_OUTPUT_TOKENS
     )
     if provider == "ollama":
         payload["format"] = _ollama_schema(json_schema) if json_schema else "json"
+        if image_base64 is not None:
+            payload["messages"][-1]["images"] = [image_base64]
+            payload["options"]["num_ctx"] = 4096
     elif provider == "gemini":
         payload["generationConfig"]["responseMimeType"] = "application/json"
         if json_schema:
@@ -151,8 +155,11 @@ async def generate_json(
         payload["response_format"] = {"type": "json_object"}
 
     async def _post(client: httpx.AsyncClient) -> dict:
+        timeout = config.LLM_REQUEST_TIMEOUT_SECONDS
+        if image_base64:
+            timeout = max(timeout, 75.0)
         response = await client.post(
-            url, headers=headers, json=payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS
+            url, headers=headers, json=payload, timeout=timeout
         )
         response.raise_for_status()
         text = _extract_text(provider, response.json()).strip()

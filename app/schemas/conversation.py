@@ -67,6 +67,7 @@ class ConversationState(BaseModel):
     last_shown_variant_ids: dict[int, int] = Field(default_factory=dict)
     focused_product_id: int | None = Field(default=None, gt=0)
     last_recommendation_id: str | None = None
+    awaiting_device_code: bool = False
     turns: int = 0
     topic_started_at: int = Field(default=0, ge=0)
 

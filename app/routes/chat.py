@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -8,9 +9,19 @@ from app.core.rate_limit import enforce_chat_rate_limit
 from app.core.privacy import redact_pii
 from app.schemas.chat import ChatFeedbackRequest, ChatFeedbackResponse, ChatRequest, ChatResponse
 from app.repositories.user_interaction_repository import record_chat_feedback
+from app.services.chat_image import prepare_image
 from app.services.chat_v2 import process_turn, stream_turn
 
 router = APIRouter()
+
+
+async def _chat_image(image_base64: str | None) -> str | None:
+    if image_base64 is None:
+        return None
+    try:
+        return await run_in_threadpool(prepare_image, image_base64)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/chat/feedback", response_model=ChatFeedbackResponse)
@@ -49,6 +60,7 @@ async def chat_consultation(
         session_id=chat_req.session_id,
         db=db,
         limit=chat_req.limit,
+        image_base64=await _chat_image(chat_req.image_base64),
         http_client=http_client,
     )
 
@@ -70,6 +82,7 @@ async def chat_consultation_stream(
         session_id=chat_req.session_id,
         db=db,
         limit=chat_req.limit,
+        image_base64=await _chat_image(chat_req.image_base64),
         http_client=http_client,
     )
     return StreamingResponse(
