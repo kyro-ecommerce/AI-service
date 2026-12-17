@@ -1,5 +1,6 @@
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -209,3 +210,130 @@ def test_openrouter_skips_image_json_requests(monkeypatch):
     monkeypatch.setattr(config, "OPENROUTER_API_KEY", "test-openrouter-key")
     result = asyncio.run(llm_client.generate_json("sys", "usr", image_base64="ZmFrZS1qcGVn"))
     assert result is None
+
+
+@pytest.fixture
+def gemini_retry(monkeypatch):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(config, "LLM_REQUEST_TIMEOUT_SECONDS", 8.0)
+    sleep = AsyncMock()
+    monkeypatch.setattr(llm_client.asyncio, "sleep", sleep)
+    monkeypatch.setattr(llm_client.random, "uniform", lambda a, b: 0.0)
+    return sleep
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [0, 1, 2, 3])
+async def test_gemini_image_retries_then_returns_label_or_fallback(gemini_retry, failures):
+    from app.services import chat_image
+
+    requests = []
+
+    def respond(request):
+        requests.append(request.content)
+        if len(requests) <= failures:
+            return httpx.Response(503)
+        text = json.dumps({"device": "phone", "logo": "Apple", "text": "", "os": ""})
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        label = await chat_image.read_device_label("ZmFrZS1qcGVn", client)
+    assert len(requests) == min(failures + 1, 3)
+    assert len(set(requests)) == 1
+    assert [call.args[0] for call in gemini_retry.await_args_list] == [1.0, 2.0][:failures]
+    if failures == 3:
+        assert label is None
+    else:
+        assert label.device == "phone" and label.logo == "Apple"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "status"), [
+    ("ollama", 503), ("openrouter", 503), ("gemini", 400), ("gemini", 429), ("gemini", 500),
+])
+async def test_only_gemini_503_retries(monkeypatch, gemini_retry, provider, status):
+    monkeypatch.setattr(config, "LLM_PROVIDER", provider)
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "test-openrouter-key")
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(status)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await llm_client.generate("sys", "usr", http_client=client)
+    assert len(requests) == 1
+    gemini_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_gemini_respects_retry_after_and_skips_delay_over_budget(gemini_retry):
+    delays = iter(["3", "60"])
+
+    def respond(request):
+        return httpx.Response(503, headers={"Retry-After": next(delays)})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            await llm_client.generate("sys", "usr", http_client=client)
+    assert exc.value.response.headers["Retry-After"] == "60"
+    gemini_retry.assert_awaited_once_with(3.0)
+
+
+@pytest.mark.asyncio
+async def test_gemini_request_deadline_stops_slow_retry(monkeypatch, gemini_retry):
+    monkeypatch.setattr(config, "LLM_REQUEST_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(llm_client, "_GEMINI_RETRY_DELAYS", (0.0, 0.0))
+    requests = []
+
+    async def respond(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(503)
+        await asyncio.Event().wait()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            await asyncio.wait_for(llm_client.generate("sys", "usr", http_client=client), timeout=1)
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_gemini_retries_before_stream_starts_only(gemini_retry):
+    responses = []
+
+    def respond(request):
+        if not responses:
+            response = httpx.Response(503, headers={"Retry-After": "invalid"}, stream=httpx.ByteStream(b"busy"))
+        else:
+            assert responses[0].is_closed
+            event = json.dumps({"candidates": [{"content": {"parts": [{"text": "Xin chào"}]}}]})
+            response = httpx.Response(200, text=f"data: {event}\n\ndata: [DONE]\n\n")
+        responses.append(response)
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        chunks = [chunk async for chunk in llm_client.stream_text("sys", "usr", http_client=client)]
+    assert chunks == ["Xin chào"]
+    assert len(responses) == 2 and all(response.is_closed for response in responses)
+    gemini_retry.assert_awaited_once_with(1.0)
+
+
+@pytest.mark.asyncio
+async def test_gemini_never_replays_partial_stream(gemini_retry):
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"candidates":[{"content":{"parts":[{"text":"Hello"}]}}]}\n\n'
+            raise httpx.ReadError("connection dropped")
+
+    def respond(request):
+        return httpx.Response(200, stream=BrokenStream())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        stream = llm_client.stream_text("sys", "usr", http_client=client)
+        assert await anext(stream) == "Hello"
+        with pytest.raises(httpx.ReadError):
+            await anext(stream)
+    gemini_retry.assert_not_awaited()

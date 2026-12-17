@@ -6,7 +6,12 @@ reply. Hosted providers require explicit selection and credentials.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import random
+import time
+from contextlib import aclosing
+from email.utils import parsedate_to_datetime
 from typing import Literal
 
 import httpx
@@ -16,6 +21,52 @@ from app.core import config
 Provider = Literal["ollama", "gemini", "openrouter"]
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+_GEMINI_RETRY_DELAYS = (1.0, 2.0)
+
+
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    """Respect Retry-After (seconds or HTTP date) and stagger concurrent retries."""
+    delay = _GEMINI_RETRY_DELAYS[attempt] + random.uniform(0, 0.25)
+    header = response.headers.get("Retry-After", "").strip()
+    if not header:
+        return delay
+    try:
+        if header.isdecimal():
+            return max(delay, float(header))
+        return max(delay, parsedate_to_datetime(header).timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        return delay
+
+
+async def _send(
+    client: httpx.AsyncClient, provider: Provider, url: str, headers: dict, payload: dict,
+    *, timeout: float, stream: bool = False,
+) -> httpx.Response:
+    """Share one Gemini deadline across attempts. Never replay a started stream."""
+    if provider != "gemini":
+        request = client.build_request("POST", url, headers=headers, json=payload, timeout=timeout)
+        return await client.send(request, stream=stream)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    attempt = 0
+    try:
+        async with asyncio.timeout_at(deadline):
+            while True:
+                request = client.build_request(
+                    "POST", url, headers=headers, json=payload, timeout=deadline - loop.time()
+                )
+                response = await client.send(request, stream=stream)
+                if response.status_code != 503 or attempt == len(_GEMINI_RETRY_DELAYS):
+                    return response
+                delay = _retry_delay(response, attempt)
+                if loop.time() + delay >= deadline:
+                    return response
+                await response.aclose()
+                await asyncio.sleep(delay)
+                attempt += 1
+    except TimeoutError as exc:
+        raise httpx.ReadTimeout("Gemini request deadline exceeded") from exc
 
 
 def configured_provider() -> Provider | None:
@@ -129,8 +180,8 @@ async def generate(
     )
 
     async def _post(client: httpx.AsyncClient) -> str:
-        response = await client.post(
-            url, headers=headers, json=payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS
+        response = await _send(
+            client, provider, url, headers, payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS
         )
         response.raise_for_status()
         return _extract_text(provider, response.json()).strip()
@@ -180,9 +231,7 @@ async def generate_json(
         timeout = config.LLM_REQUEST_TIMEOUT_SECONDS
         if image_base64:
             timeout = max(timeout, 75.0)
-        response = await client.post(
-            url, headers=headers, json=payload, timeout=timeout
-        )
+        response = await _send(client, provider, url, headers, payload, timeout=timeout)
         response.raise_for_status()
         text = _extract_text(provider, response.json()).strip()
         if text.startswith("```"):
@@ -233,9 +282,10 @@ async def stream_text(
         return (choice.get("delta") or {}).get("content") or ""
 
     async def _iterate(client: httpx.AsyncClient):
-        async with client.stream(
-            "POST", url, headers=headers, json=payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS
-        ) as response:
+        response = await _send(
+            client, provider, url, headers, payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS, stream=True
+        )
+        async with aclosing(response):
             response.raise_for_status()
             async for line in response.aiter_lines():
                 if not line.startswith("data:"):
