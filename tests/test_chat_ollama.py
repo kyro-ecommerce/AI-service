@@ -170,8 +170,38 @@ def test_gemini_reads_product_image_with_inline_data_and_clean_schema(monkeypatc
     assert parts[1] == {"inlineData": {"mimeType": "image/jpeg", "data": "ZmFrZS1qcGVn"}}
     schema = captured[0]["generationConfig"]["responseSchema"]
     assert "title" not in schema
+    assert schema["properties"]["device"]["enum"] == ["unknown", *chat_image.CATEGORY_NAMES]
     assert "maxLength" not in schema["properties"]["logo"]
     assert "maxLength" not in schema["properties"]["text"]
+
+
+@pytest.mark.parametrize(("provider", "unknown"), [("gemini", "unknown"), ("ollama", "")])
+def test_logo_only_image_preserves_unknown_device(monkeypatch, provider, unknown):
+    from app.services import chat_image
+
+    monkeypatch.setattr(config, "LLM_PROVIDER", provider)
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(config, "OLLAMA_BASE_URL", "http://ollama.test:11434")
+    monkeypatch.setattr(config, "OLLAMA_MODEL", "qwen3.5:4b")
+
+    def transport(request):
+        payload = json.loads(request.content)
+        reply = json.dumps({"device": unknown, "logo": "ASUS", "text": "", "os": ""})
+        if provider == "ollama":
+            assert payload["format"]["properties"]["device"]["enum"] == ["", *chat_image.CATEGORY_NAMES]
+            assert payload["messages"][-1]["images"] == ["ZmFrZS1qcGVn"]
+            return ollama_reply(reply)
+        schema = payload["generationConfig"]["responseSchema"]
+        assert "" not in schema["properties"]["device"]["enum"]
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": reply}]}}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            return await chat_image.read_device_label("ZmFrZS1qcGVn", client)
+
+    label = asyncio.run(run())
+    assert label is not None
+    assert label.device == "" and label.logo == "ASUS"
 
 
 def test_openrouter_skips_image_json_requests(monkeypatch):
