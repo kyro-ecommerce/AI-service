@@ -31,12 +31,24 @@ def rank_similar_snapshot(
     products: list[Product], target: Product, limit: int = 5,
     target_variant_id: int | None = None,
     ranking_policy: str = "hybrid",
+    *,
+    cheaper_only: bool = False,
+    min_candidate_price: int | None = None,
+    max_candidate_price: int | None = None,
 ) -> RecommendationResponse:
     if ranking_policy not in {"hybrid", "capacity_first"}:
         raise ValueError("Unsupported similar ranking policy")
     candidates = retrieve_candidates_for_similar(products, target, limit=None)
     target_result = project_similar_skus(target)
     representative = select_target_variant(target_result, target_variant_id)
+
+    def price_matches(price: int, anchor: int) -> bool:
+        return (
+            (not cheaper_only or 0 < price < anchor)
+            and (min_candidate_price is None or price >= min_candidate_price)
+            and (max_candidate_price is None or 0 < price <= max_candidate_price)
+        )
+
     if ranking_policy == "capacity_first" and (
         representative is None or capacity_proximity(representative, representative) is None
     ):
@@ -51,8 +63,10 @@ def rank_similar_snapshot(
     if target_result.status == "absent_snapshot":
         # Flat comparison only when BOTH products lack a SKU snapshot. Do not
         # conceal empty/malformed snapshots or mix SKU and parent price bases.
+        target_price = target.discounted_price or target.original_price or 0
         response = rerank_similar_candidates(target, [
             p for p, result in candidate_results if result.status == "absent_snapshot"
+            and price_matches(p.discounted_price or p.original_price or 0, target_price)
         ], limit)
         response.comparison_basis = "product_snapshot"
         response.comparison_status = "absent_snapshot"
@@ -68,7 +82,10 @@ def rank_similar_snapshot(
             scored = [
                 (*score_similar_candidate(representative.scoped_product, row.scoped_product), row)
                 for row in result.projections
+                if price_matches(row.variant.sale_price_vnd, representative.variant.sale_price_vnd)
             ]
+            if not scored:
+                continue
             def priority(item):
                 score, _, row = item
                 if ranking_policy == "capacity_first":

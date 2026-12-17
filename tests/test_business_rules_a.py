@@ -105,7 +105,9 @@ def test_claims_backed_by_catalog_facts_are_kept():
     plan = _plan([Product(product_id=20, title="ROG Zephyrus G14", category_name="laptop",
                           screen_size="14 inch - 120Hz (OLED)", battery_capacity="76 Wh",
                           original_price=35_091_000)])
-    assert chat_v2.sentence_ok("Máy có pin 76 Wh và màn hình đẹp.", plan)
+    sentence = "Máy có pin 76 Wh và màn hình đẹp."
+    assert chat_v2.sentence_ok(sentence, plan)
+    assert not chat_v2.sentence_ok(sentence, plan, block_catalog_restatements=True)
 
 
 def test_facts_tell_the_model_which_wishes_are_unconfirmed():

@@ -37,6 +37,10 @@ STORE_QA_ANSWERS = {
     "dia chi": "Mình chưa có nguồn địa chỉ cửa hàng đã được xác nhận. Bạn cần kiểm tra thông tin liên hệ chính thức của cửa hàng; mình không tự suy ra địa chỉ hay phạm vi phục vụ.",
 }
 STORE_QA_TOPIC_PATTERN = r"\b(?:bao hanh|giao hang|doi tra|dia chi|ban la ai)\b"
+_PRODUCT_WARRANTY_QUESTION = re.compile(
+    r"(?:mau|may|san pham|cai|con)(?: (?:nay|do|vua goi y|thu \d+))? "
+    r"(?:co (?:duoc )?bao hanh(?: \d+ (?:nam|thang))? khong|bao hanh (?:bao lau|may nam|may thang))"
+)
 
 
 def is_pure_greeting(normalized_msg: str) -> bool:
@@ -73,6 +77,8 @@ def get_store_qa_response(normalized_msg: str) -> str | None:
     product constraints and additional clauses must not be silently discarded.
     """
     message = re.sub(r"\s+", " ", normalized_msg).strip().rstrip("?!.").strip()
+    if _PRODUCT_WARRANTY_QUESTION.fullmatch(message):
+        return STORE_QA_ANSWERS["bao hanh"]
     if message in {"ban la ai", "ban la ai a", "cho minh hoi ban la ai"}:
         return (
             "Mình là trợ lý AI tư vấn mua sắm của Kyro Store. Mình hỗ trợ tìm và "

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Sequence
@@ -142,16 +143,32 @@ def _semantic_scores(query_text: str, products: Sequence[Product]) -> dict[int, 
     return {pid: (value - low) / span if span > 0 else 1.0 for pid, value in raw.items()}
 
 
+_WEIGHT = re.compile(r"(?:khoang\s+)?(\d+(?:[.,]\d+)?)\s*(kg|g)")
+
+
+def _weight_kg(product: Product) -> float:
+    match = _WEIGHT.fullmatch(fold(product.weight or "").strip())
+    if match is None:
+        return 0.0
+    value, unit = match.groups()
+    return float(value.replace(",", ".")) / (1000 if unit == "g" else 1)
+
+
 def _soft_scores(preferences: Sequence[str], products: Sequence[Product]) -> dict[int, float]:
     from app.services.product_content import build_embedding_text
 
     terms = [fold(p).strip() for p in preferences if p and p.strip()]
     if not terms:
         return {}
+    prefer_light = "mong nhe" in terms
+    weights = {p.product_id: _weight_kg(p) for p in products} if prefer_light else {}
+    lightest = min((w for w in weights.values() if w > 0), default=0.0)
     scores = {}
     for product in products:
         text = fold(build_embedding_text(product))
-        scores[product.product_id] = sum(1 for term in terms if term in text) / len(terms)
+        weight = weights.get(product.product_id, 0.0)
+        matched = sum(1 for term in terms if term != "mong nhe" and term in text)
+        scores[product.product_id] = (matched + (lightest / weight if weight else 0.0)) / len(terms)
     return scores
 
 
@@ -219,7 +236,7 @@ def rank_products(
             reasons.append(f"đúng hãng {product.brand} bạn ưu tiên")
         if parts.get("price_fit", 0) >= 0.9:
             reasons.append("sát mức giá bạn nêu")
-        if parts.get("soft", 0) > 0:
+        if parts.get("soft", 0) > 0 and "mỏng nhẹ" not in soft_preferences:
             reasons.append("khớp ưu tiên của bạn theo mô tả catalog")
         if parts.get("profile", 0) >= 0.5:
             reasons.append("gần với sản phẩm bạn hay xem")

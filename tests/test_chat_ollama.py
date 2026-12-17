@@ -1,0 +1,125 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core import config
+from app.main import app
+from app.services import chat_nlu, chat_v2, llm_client
+
+
+CHAT = "/api/v1/ai/chat"
+QUESTION = "Tìm laptop dưới 20 triệu, RAM từ 16GB để học lập trình"
+MODEL_REPLY = "Mẫu này phù hợp với nhu cầu học lập trình của bạn."
+
+
+def ollama_reply(text):
+    return httpx.Response(200, json={"message": {"content": text}, "done": True, "done_reason": "stop"})
+
+
+def stream_events(response):
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    assert events[-1] == {"type": "done"}
+    return events[0] | {"reply": "".join(event.get("content", "") for event in events)}
+
+
+@pytest.fixture
+def connect_ollama(monkeypatch):
+    monkeypatch.setattr(chat_nlu, "llm_client", llm_client)
+    monkeypatch.setattr(chat_v2, "llm_client", llm_client)
+    monkeypatch.setattr(config, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "OLLAMA_BASE_URL", "http://ollama.test:11434")
+    monkeypatch.setattr(config, "OLLAMA_MODEL", "qwen3.5:4b")
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "legacy-key")
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "legacy-key")
+    clients = []
+
+    def connect(handler):
+        requests = []
+
+        def transport(request):
+            assert str(request.url) == "http://ollama.test:11434/api/chat"
+            assert "authorization" not in request.headers and "x-goog-api-key" not in request.headers
+            payload = json.loads(request.content)
+            assert payload["model"] == "qwen3.5:4b"
+            assert payload["think"] is False and payload["stream"] is False
+            requests.append(payload)
+            return handler(request, payload)
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(transport))
+        clients.append(http_client)
+        monkeypatch.setattr(app.state, "http_client", http_client, raising=False)
+        return requests
+
+    yield connect
+    for client in clients:
+        asyncio.run(client.aclose())
+
+
+@pytest.mark.parametrize("path", [CHAT, CHAT + "/stream"])
+def test_vietnamese_chat_uses_ollama_and_follows_up_with_catalog_price(connect_ollama, path):
+    def respond(_request, payload):
+        if "format" in payload:
+            budget = payload["format"]["properties"]["budget_max"]
+            assert budget == {"type": ["integer", "null"]}
+            assert payload["options"]["num_predict"] == 400
+            user_turn = json.loads(payload["messages"][1]["content"])
+            assert user_turn["message"] == QUESTION
+            return ollama_reply('{"intent":"recommend","usage":"lập trình"}')
+        assert "Laptop Test 16GB" in payload["messages"][0]["content"]
+        return ollama_reply(MODEL_REPLY)
+
+    requests = connect_ollama(respond)
+    client = TestClient(app)
+    first = client.post(path, json={"message": QUESTION, "user_id": 37})
+    assert first.status_code == 200
+    data = first.json() if path == CHAT else stream_events(first)
+    assert MODEL_REPLY in data["reply"]
+    assert [product["product_id"] for product in data["recommended_products"]] == [1]
+    assert "≤ 20tr" in data["conditions"]
+    assert "RAM ≥ 16GB" in data["conditions"]
+
+    follow_up = client.post(CHAT + "/stream", json={
+        "message": "Cái thứ 1 giá bao nhiêu?", "conversation_id": data["conversation_id"], "user_id": 37,
+    })
+    assert follow_up.status_code == 200
+    follow_up_data = stream_events(follow_up)
+    assert follow_up_data["intent"] == "product_question"
+    assert follow_up_data["conversation_id"] == data["conversation_id"]
+    assert "15.000.000" in follow_up_data["reply"]
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("failure", [
+    "unreachable", "timeout", "invalid_json", "model_unavailable", "answer_timeout", "truncated_reply",
+])
+def test_vietnamese_chat_uses_template_on_ollama_failure(connect_ollama, monkeypatch, failure):
+    def respond(request, payload):
+        if failure == "unreachable":
+            raise httpx.ConnectError("Ollama is down", request=request)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("Ollama timed out", request=request)
+        if failure == "model_unavailable":
+            return httpx.Response(404, json={"error": "model not found"})
+        if failure == "invalid_json":
+            return ollama_reply("invalid structured reply")
+        if "format" in payload:
+            return ollama_reply('{"intent":"recommend"}')
+        if failure == "answer_timeout":
+            raise httpx.ReadTimeout("Ollama timed out while writing the answer", request=request)
+        return httpx.Response(200, json={
+            "message": {"content": MODEL_REPLY}, "done": True, "done_reason": "length",
+        })
+
+    requests = connect_ollama(respond)
+    client = TestClient(app)
+    response = client.post(CHAT, json={"message": QUESTION})
+    monkeypatch.setattr(config, "LLM_PROVIDER", "none")
+    template = client.post(CHAT, json={"message": QUESTION})
+    assert response.status_code == template.status_code == 200
+    assert response.json()["reply"] == template.json()["reply"]
+    assert MODEL_REPLY not in response.json()["reply"]
+    assert [product["product_id"] for product in response.json()["recommended_products"]] == [1]
+    assert len(requests) == (2 if failure in {"answer_timeout", "truncated_reply"} else 1)

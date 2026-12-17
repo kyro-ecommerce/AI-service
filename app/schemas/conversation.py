@@ -31,10 +31,11 @@ Intent = Literal[
     "greeting",
     "policy",
     "reset",
+    "off_topic",        # clear request outside shopping assistance
     "chitchat",
 ]
 HARD_SLOTS = (
-    "category", "budget_min", "budget_max", "budget_target", "ram_min", "storage_min",
+    "category", "accessory_type", "budget_min", "budget_max", "budget_target", "ram_min", "storage_min",
     "brands_include", "brands_exclude",
 )
 MAX_TEXT_ITEMS = 6
@@ -51,6 +52,7 @@ def target_ceiling(target: int) -> int:
 
 class ConversationState(BaseModel):
     category: str | None = None
+    accessory_type: Literal["power_bank"] | None = None
     budget_min: int | None = Field(default=None, gt=0)
     budget_max: int | None = Field(default=None, gt=0)
     budget_target: int | None = Field(default=None, gt=0)
@@ -63,8 +65,10 @@ class ConversationState(BaseModel):
     soft_preferences: list[str] = Field(default_factory=list, max_length=MAX_TEXT_ITEMS)
     last_shown_ids: list[int] = Field(default_factory=list, max_length=10)
     last_shown_variant_ids: dict[int, int] = Field(default_factory=dict)
+    focused_product_id: int | None = Field(default=None, gt=0)
     last_recommendation_id: str | None = None
     turns: int = 0
+    topic_started_at: int = Field(default=0, ge=0)
 
     @field_validator("category")
     @classmethod
@@ -76,6 +80,12 @@ class ConversationState(BaseModel):
     @property
     def has_hard_slots(self) -> bool:
         return any(getattr(self, name) for name in HARD_SLOTS) or bool(self.brands_preferred)
+
+    @property
+    def budget_ceiling(self) -> int | None:
+        if self.budget_max is not None:
+            return self.budget_max
+        return target_ceiling(self.budget_target) if self.budget_target else None
 
     def to_requirements(self, raw_query: str) -> ConsultationRequirements:
         """Hard slots as constraints for the shared eligibility stage."""
@@ -98,7 +108,7 @@ class ConversationState(BaseModel):
         if self.budget_max:
             add("price_vnd", "lte", self.budget_max, f"tối đa {_money(self.budget_max)}")
         elif self.budget_target:
-            ceiling = target_ceiling(self.budget_target)
+            ceiling = self.budget_ceiling
             add("price_vnd", "lte", ceiling, f"tầm {_money(self.budget_target)} (đến {_money(ceiling)})")
         if self.budget_min:
             add("price_vnd", "gte", self.budget_min, f"từ {_money(self.budget_min)}")
@@ -115,7 +125,9 @@ class ConversationState(BaseModel):
     def chips(self) -> list[str]:
         """Short labels of the active conditions, shown above the chat input."""
         labels = []
-        if self.category:
+        if self.accessory_type == "power_bank":
+            labels.append("sạc dự phòng")
+        elif self.category:
             labels.append(self.category)
         if self.budget_min and self.budget_max:
             labels.append(f"{_money(self.budget_min)}–{_money(self.budget_max)}")
@@ -144,9 +156,11 @@ class StateUpdate(BaseModel):
     """Slot changes proposed for one turn; ``clear`` empties named slots."""
 
     category: str | None = None
+    accessory_type: Literal["power_bank"] | None = None
     budget_min: int | None = Field(default=None, gt=0)
     budget_max: int | None = Field(default=None, gt=0)
     budget_target: int | None = Field(default=None, gt=0)
+    keep_previous_budget: bool = False
     ram_min: int | None = Field(default=None, gt=0)
     storage_min: int | None = Field(default=None, gt=0)
     brands_include: list[str] = Field(default_factory=list, max_length=MAX_TEXT_ITEMS)
@@ -167,11 +181,29 @@ class TurnInterpretation(BaseModel):
     wants_alternatives: bool = False   # "cái khác", "còn mẫu nào khác"
     cheaper: bool = False              # "rẻ hơn"
     source: Literal["llm", "parser"] = "parser"
+    llm_failed: bool = Field(default=False, exclude=True)
 
 
 def _without(items: list[str], removed: list[str]) -> list[str]:
     gone = {x.casefold() for x in removed}
     return [b for b in items if b.casefold() not in gone]
+
+
+def start_product_topic(state: ConversationState, update: StateUpdate) -> ConversationState:
+    """Scope recommendations and references to the newly requested product type."""
+    if not state.category or not update.category:
+        return state
+    if (state.category, state.accessory_type) == (update.category, update.accessory_type):
+        return state
+    return ConversationState(
+        category=update.category,
+        accessory_type=update.accessory_type,
+        budget_min=state.budget_min if update.keep_previous_budget else None,
+        budget_max=state.budget_max if update.keep_previous_budget else None,
+        budget_target=state.budget_target if update.keep_previous_budget else None,
+        turns=state.turns,
+        topic_started_at=state.turns,
+    )
 
 
 def apply_update(state: ConversationState, update: StateUpdate) -> ConversationState:
@@ -186,12 +218,16 @@ def apply_update(state: ConversationState, update: StateUpdate) -> ConversationS
             data["storage_min"] = None
         elif slot == "brands":
             data["brands_include"], data["brands_preferred"], data["brands_exclude"] = [], [], []
+        elif slot == "category":
+            data.update(category=None, accessory_type=None)
         else:
             data[slot] = [] if slot == "soft_preferences" else None
     if update.category and update.category != state.category:
         # A new product type invalidates type-specific constraints.
-        data.update(ram_min=None, storage_min=None, soft_preferences=[], usage=None)
+        data.update(ram_min=None, storage_min=None, soft_preferences=[], usage=None, brands_preferred=[])
         data["category"] = update.category
+    if update.category:
+        data["accessory_type"] = update.accessory_type
     # A new budget statement replaces the previous one of the other kind.
     if update.budget_target is not None:
         data.update(budget_target=update.budget_target, budget_max=None, budget_min=None)

@@ -21,8 +21,22 @@ python -m venv .venv
 ```
 
 Create your own `.env` from `.env.example`; do not overwrite an existing local
-configuration or commit credentials. Set URLs for your environment. Supply a
-Gemini key only if external calls are intended; model availability is project-specific.
+configuration or commit credentials. Set URLs for your environment.
+
+Chat defaults to `LLM_PROVIDER=ollama` with `OLLAMA_MODEL=qwen3.5:4b`.
+With Ollama running on the host, download the model once:
+
+```powershell
+ollama pull qwen3.5:4b
+```
+
+Set `OLLAMA_BASE_URL` for Python running directly on the host. For Docker Compose,
+set `OLLAMA_BASE_URL_IN_DOCKER` in the Compose project's environment if Ollama
+uses an address other than `http://host.docker.internal:11434`, and make sure
+Ollama accepts connections from the AI container. Use `LLM_PROVIDER=none` for
+the parser and reply templates. The `gemini` and `openrouter` providers require
+explicit selection and their respective API key. When Ollama fails, the chat
+uses the parser or the prepared reply template for that turn.
 
 After reviewing and approving the target DB, apply migrations and start the API:
 
@@ -177,8 +191,7 @@ descriptive; low traffic does not show that one strategy is better.
 ## Verification and remaining limits
 
 ```powershell
-$env:GEMINI_API_KEY = ' '
-$env:OPENROUTER_API_KEY = ' '
+$env:LLM_PROVIDER = 'none'
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m ruff check app scripts tests migrations tools
 docker exec ai_service_app python scripts/build_evaluation_report.py   # offline evaluation summary

@@ -61,8 +61,7 @@ async def chat_consultation_stream(
     identity: RequestIdentity = Depends(get_request_identity),
     _rate_limit: None = Depends(enforce_chat_rate_limit),
 ) -> StreamingResponse:
-    """Multi-turn assistant over SSE: a metadata event (cards, conversation_id,
-    conditions) first, then verified answer chunks as the model produces them."""
+    """Send chat metadata first, followed by verified answer chunks over SSE."""
     http_client = getattr(request.app.state, "http_client", None)
     generator = stream_turn(
         chat_req.message,

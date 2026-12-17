@@ -84,6 +84,10 @@ def recommend_similar_products(
     limit: int = 5,
     target_variant_id: int | None = None,
     ranking_policy: str = "hybrid",
+    *,
+    cheaper_only: bool = False,
+    min_candidate_price: int | None = None,
+    max_candidate_price: int | None = None,
 ) -> RecommendationResponse | None:
     """Two-Stage Recommendation Pipeline for Similar Products with Cache."""
     target_product = find_product_by_id(products, target_product_id)
@@ -93,13 +97,21 @@ def recommend_similar_products(
     # A fresh hash does not make an already-cached DB snapshot fresh.
     fingerprint = _catalog_fingerprint(products)
     cache_key = f"rec_similar:{SIMILAR_SKU_POLICY_VERSION}:{ranking_policy}:{target_product_id}:{target_variant_id}:{limit}:{fingerprint}"
+    if cheaper_only:
+        cache_key += ":cheaper"
+    if min_candidate_price is not None or max_candidate_price is not None:
+        cache_key += f":budget:{min_candidate_price}:{max_candidate_price}"
 
     def _compute():
         # Suspect prices are never recommended; the target itself stays usable.
         pool = recommendable(products)
         if target_product not in pool:
             pool = [*pool, target_product]
-        return rank_similar_snapshot(pool, target_product, limit, target_variant_id=target_variant_id, ranking_policy=ranking_policy)
+        return rank_similar_snapshot(
+            pool, target_product, limit, target_variant_id=target_variant_id,
+            ranking_policy=ranking_policy, cheaper_only=cheaper_only,
+            min_candidate_price=min_candidate_price, max_candidate_price=max_candidate_price,
+        )
 
     return get_cached_recommendation(cache_key, _compute)
 
