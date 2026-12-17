@@ -123,3 +123,59 @@ def test_vietnamese_chat_uses_template_on_ollama_failure(connect_ollama, monkeyp
     assert MODEL_REPLY not in response.json()["reply"]
     assert [product["product_id"] for product in response.json()["recommended_products"]] == [1]
     assert len(requests) == (2 if failure in {"answer_timeout", "truncated_reply"} else 1)
+
+
+def test_gemini_reads_product_image_with_inline_data_and_clean_schema(monkeypatch):
+    from app.services import chat_image
+
+    monkeypatch.setattr(config, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(config, "GEMINI_MODEL", "gemini-2.5-flash")
+    captured = []
+
+    def transport(request):
+        assert str(request.url) == (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        )
+        assert request.headers["x-goog-api-key"] == "test-gemini-key"
+        payload = json.loads(request.content)
+        captured.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": '{"device":"laptop","logo":"Apple","text":"MacBook Air M3","os":"macOS"}'}
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http_client:
+            return await chat_image.read_device_label("ZmFrZS1qcGVn", http_client)
+
+    label = asyncio.run(run())
+    assert label is not None
+    assert label.device == "laptop"
+    assert label.logo == "Apple"
+    assert label.text == "MacBook Air M3"
+    assert len(captured) == 1
+
+    parts = captured[0]["contents"][0]["parts"]
+    assert parts[1] == {"inlineData": {"mimeType": "image/jpeg", "data": "ZmFrZS1qcGVn"}}
+    schema = captured[0]["generationConfig"]["responseSchema"]
+    assert "title" not in schema
+    assert "maxLength" not in schema["properties"]["logo"]
+    assert "maxLength" not in schema["properties"]["text"]
+
+
+def test_openrouter_skips_image_json_requests(monkeypatch):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "openrouter")
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "test-openrouter-key")
+    result = asyncio.run(llm_client.generate_json("sys", "usr", image_base64="ZmFrZS1qcGVn"))
+    assert result is None

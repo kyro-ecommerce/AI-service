@@ -91,6 +91,24 @@ def _ollama_schema(value):
     return value
 
 
+def _gemini_schema(value):
+    """Strip JSON Schema keywords unsupported by Gemini's OpenAPI responseSchema."""
+    allowed = {"type", "format", "description", "nullable", "enum", "items", "properties", "required"}
+    if isinstance(value, list):
+        return [_gemini_schema(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if key not in allowed:
+                continue
+            if key == "properties" and isinstance(item, dict):
+                result[key] = {prop: _gemini_schema(prop_schema) for prop, prop_schema in item.items()}
+            else:
+                result[key] = _gemini_schema(item)
+        return result
+    return value
+
+
 async def generate(
     system: str,
     user: str,
@@ -137,7 +155,7 @@ async def generate_json(
     The caller validates the content against the user's message.
     """
     provider = configured_provider()
-    if provider is None or (image_base64 is not None and provider != "ollama"):
+    if provider is None or (image_base64 is not None and provider not in {"ollama", "gemini"}):
         return None
     url, headers, payload = _request(
         provider, system, user, 0.0, max_tokens or config.LLM_MAX_OUTPUT_TOKENS
@@ -148,9 +166,13 @@ async def generate_json(
             payload["messages"][-1]["images"] = [image_base64]
             payload["options"]["num_ctx"] = 4096
     elif provider == "gemini":
+        if image_base64 is not None:
+            payload["contents"][0]["parts"].append(
+                {"inlineData": {"mimeType": "image/jpeg", "data": image_base64}}
+            )
         payload["generationConfig"]["responseMimeType"] = "application/json"
         if json_schema:
-            payload["generationConfig"]["responseSchema"] = json_schema
+            payload["generationConfig"]["responseSchema"] = _gemini_schema(json_schema)
     else:
         payload["response_format"] = {"type": "json_object"}
 
