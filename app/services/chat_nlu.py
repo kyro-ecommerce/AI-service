@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import re
 from decimal import Decimal
 
@@ -28,8 +27,7 @@ from app.core.taxonomy import CATEGORY_NAMES, detect_categories, fold, names_pow
 from app.schemas.conversation import ConversationState, StateUpdate, TurnInterpretation, start_product_topic
 from app.services import llm_client
 from app.services.consultation_core import BRANDS, parse_requirements
-
-logger = logging.getLogger("ai-service.chat-nlu")
+from app.services.llm_client import report_failure
 
 _NUMBER = r"(\d+(?:[.,]\d+)?)"
 _MONEY_UNIT = r"(trieu|tr|cu|k|nghin|ngan)"
@@ -444,6 +442,6 @@ async def interpret_turn(
                 raw, message, parsed, len(state.last_shown_ids), current_category=state.category,
             )
     except Exception as exc:  # never log prompts or provider bodies
-        logger.info("Turn interpretation fell back to parser (%s)", type(exc).__name__)
+        report_failure("interpretation", exc)
     parsed.llm_failed = provider == "ollama"
     return parsed

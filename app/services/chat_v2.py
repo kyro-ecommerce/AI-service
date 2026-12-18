@@ -16,13 +16,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import AsyncIterator
 
 import httpx
 
-from app.core.config import LLM_TOTAL_BUDGET_SECONDS
 from app.core.privacy import redact_pii
 from app.core.taxonomy import fold, names_power_bank
 from app.repositories import conversation_repository as conversations
@@ -31,6 +31,7 @@ from app.schemas.consultation import ConsultationRequirements
 from app.schemas.conversation import ConversationState, StateUpdate, TurnInterpretation, apply_update, start_product_topic
 from app.schemas.product import Product
 from app.services import chat_image, chat_tools, llm_client, recommendation_tracking
+from app.services.llm_client import chat_deadline, report_failure
 from app.services.catalog_variant import VARIANT_SNAPSHOT_KEY, VariantEligibility, evaluate_product_variants
 from app.services.chat_nlu import asks_product_price, current_product_request, interpret_turn, parse_turn, product_attribute
 from app.services.consultation_core import capacity_gb
@@ -76,6 +77,7 @@ class TurnPlan:
     source: str = "database"
     llm_task: str = ""              # instruction for this intent
     positions: list[int] = field(default_factory=list)  # positions in the previous list (compare/question)
+    deadline: float | None = None
 
 
 # ---------------------------------------------------------------- helpers
@@ -642,17 +644,23 @@ def _identify_device(
     plan: TurnPlan, label: chat_image.DeviceLabel | None, catalog: list[Product], message: str, limit: int,
 ) -> None:
     plan.state.awaiting_device_code = True
-    ask_code = "Bạn gửi thêm mã máy hoặc ảnh rõ phần tem ghi model nhé."
     if label is None:
-        plan.fallback = "Hiện mình chưa đọc được ảnh. Bạn thử lại hoặc nhập mã máy nhé."
+        plan.fallback = (
+            "Dịch vụ nhận diện ảnh hiện chưa khả dụng. "
+            "Bạn có thể nhập tên sản phẩm hoặc mã máy để mình tư vấn ngay, hoặc thử lại sau nhé."
+        )
         return
     result, exact = chat_image.match_label(label, catalog, plan.state, message)
     device = _DEVICE_NAMES.get(plan.state.category, "")
+    item = "máy" if plan.state.category in {"laptop", "phone", "tablet", "desktop"} else "sản phẩm"
+    ask_code = f"Bạn có thể gửi thêm mã {item} hoặc ảnh chụp rõ tem thông tin sản phẩm nhé!"
     if not label.logo.strip() and not label.text.strip():
         intro = f"Ảnh có vẻ là {device}, nhưng mình chưa nhận ra hãng." if device else (
             "Mình chưa đọc rõ hãng hoặc tên máy trong ảnh."
         )
-        plan.fallback = f"{intro} Bạn cho mình biết hãng và mã máy hoặc gửi ảnh rõ logo, tem model nhé."
+        plan.fallback = (
+            f"{intro} Bạn cho mình biết hãng và mã {item} hoặc gửi ảnh chụp rõ logo hay tem thông tin sản phẩm nhé!"
+        )
         return
     plan.products = list(result.candidates.values())[:min(3, limit)]
     if not plan.products:
@@ -669,11 +677,13 @@ def _identify_device(
     else:
         brands = {p.brand for p in plan.products}
         brand = brands.pop() if len(brands) == 1 else None
-        kind = " ".join(filter(None, [device or "sản phẩm của", brand]))
-        intro = f"Đây có vẻ là {kind}." if brand else "Có nhiều mẫu phù hợp."
+        kind = device or "sản phẩm"
+        intro = f"Đây có vẻ là {kind} của {brand}. " if brand else ""
+        count = "một mẫu" if len(plan.products) == 1 else "một số mẫu"
+        suggestion = f"{kind} {brand}" if brand else kind
         plan.fallback = (
-            f"{intro} Mình chưa xác định được chính xác model. {ask_code}\n"
-            "Bạn có thể tham khảo các mẫu dưới đây để đối chiếu."
+            f"{intro}Mình chưa xác định được chính xác mẫu {item}. {ask_code}\n\n"
+            f"Dưới đây là {count} {suggestion} bạn có thể tham khảo."
         )
 
 
@@ -689,7 +699,7 @@ async def prepare_turn(
     http_client: httpx.AsyncClient | None,
     image_base64: str | None = None,
 ) -> TurnPlan:
-    deadline = asyncio.get_running_loop().time() + LLM_TOTAL_BUDGET_SECONDS
+    deadline = chat_deadline()
     conversation, (catalog_list, source) = await asyncio.gather(
         asyncio.to_thread(
             conversations.load_conversation, conversation_id, user_id=user_id, session_id=session_id
@@ -701,7 +711,7 @@ async def prepare_turn(
     device_label = None
     if image_base64:
         state = ConversationState(turns=state.turns, topic_started_at=state.turns)
-        device_label = await chat_image.read_device_label(image_base64, http_client)
+        device_label = await chat_image.read_device_label(image_base64, http_client, deadline=deadline)
         interpretation = parse_turn(message, state)
         interpretation.intent = "recommend"
         state = apply_update(state, interpretation.update)
@@ -716,7 +726,7 @@ async def prepare_turn(
                 message, state, conversation.history, deadline=deadline,
                 catalog_brands={p.brand for p in catalog_list if p.brand}, http_client=http_client,
             )
-    plan = TurnPlan(conversation, state, interpretation, source=source)
+    plan = TurnPlan(conversation, state, interpretation, source=source, deadline=deadline)
     intent = interpretation.intent
     k = max(1, min(limit, 6))
 
@@ -830,11 +840,18 @@ async def answer_chunks(
             stream = llm_client.stream_text(
                 system, "Tin nhắn của khách: " + redact_pii(message), http_client=http_client
             )
-            async for piece in _verified_stream(stream, plan):
-                produced = True
-                yield piece
+            # Bound model reads without cancelling the caller while it sends a chunk.
+            async with aclosing(stream):
+                verified = _verified_stream(stream, plan)
+                while True:
+                    async with asyncio.timeout_at(plan.deadline):
+                        piece = await anext(verified, None)
+                    if piece is None:
+                        break
+                    produced = True
+                    yield piece
         except Exception as exc:  # provider failure: fall back below
-            logger.warning("Chat prose stream failed (%s)", type(exc).__name__)
+            report_failure("answer", exc)
     if not produced:
         yield plan.fallback
     elif plan.catalog_summary:

@@ -1,14 +1,38 @@
-from fastapi import APIRouter, Depends, HTTPException
+import asyncio
 from typing import Any
 
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request
+from PIL import Image
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core import config
+from app.core.security import require_internal_request
 from app.db.session import get_db
+from app.services import chat_image, llm_client
 
 
 router = APIRouter()
+
+
+@router.post("/internal/gemini/check", dependencies=[Depends(require_internal_request)])
+async def check_gemini(request: Request) -> dict[str, str]:
+    """Explicit, authenticated vision probe. Never run during liveness/readiness checks."""
+    if config.LLM_PROVIDER != "gemini":
+        raise HTTPException(status_code=409, detail="gemini_not_selected")
+    if llm_client.configured_provider() != "gemini" or not config.GEMINI_MODEL.strip():
+        raise HTTPException(status_code=503, detail="gemini_not_configured")
+    # Use the same model and schema as photo chat, without any customer data.
+    sample = chat_image.encode_jpeg(Image.new("RGB", (128, 128), "white"))
+    try:
+        async with asyncio.timeout(min(12.0, config.LLM_TOTAL_BUDGET_SECONDS)):
+            await chat_image.request_vision_label(sample, getattr(request.app.state, "http_client", None))
+    except (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError) as exc:
+        reason = llm_client.report_failure("gemini_check", exc)
+        raise HTTPException(status_code=503, detail=reason) from None
+    return {"status": "ok", "provider": "gemini"}
 
 
 @router.get("/live")
