@@ -165,7 +165,7 @@ def score_similar_candidate(target_product: Product, candidate: Product) -> tupl
         rating_score = (_rating_for_ranking(candidate) / 5.0) * 0.2
         vector_score = (jaccard * 0.8) + rating_score
 
-    brand_boost = 0.15 if cand_brand and cand_brand == target_brand else 0.0
+    brand_boost = 1.0 if cand_brand and cand_brand == target_brand else 0.0
     keyword_overlap = min(len(target_keywords.intersection(cand_keywords)) * 0.05, 0.15)
     # Business rule B4: same price segment (within +/-30 %) ranks first; items
     # outside the band can still appear when the band has too few products.
