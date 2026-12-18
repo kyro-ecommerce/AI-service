@@ -154,7 +154,7 @@ def recommend_accessories(
     if target_product is None or not target_product.is_active:
         return None
 
-    cache_key = f"rec_acc_v6_copurchase:{target_product_id}:{limit}"
+    cache_key = f"rec_acc_v6_copurchase:{target_product_id}:{limit}:{_catalog_fingerprint(products)}"
 
     def _compute():
         # Legacy FP-Growth artifacts have no serving provenance contract.
