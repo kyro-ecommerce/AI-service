@@ -119,6 +119,34 @@ Business rules (group B):
 Lists are tracked as `chat_v2_hybrid`. Evaluate with
 `python scripts/evaluate_chat.py` (parser only) or `--live` (spends LLM quota).
 
+### Photo chat and Gemini diagnostics
+
+Keep `LLM_PROVIDER=ollama` for local Qwen. On production, set
+`LLM_PROVIDER=gemini`, `GEMINI_MODEL` and `GEMINI_API_KEY` in the AI service
+environment. A failed call never switches providers.
+
+Chat model calls share `LLM_TOTAL_BUDGET_SECONDS` (default 12 seconds, capped
+at 30) across interpretation, streaming and retries. Each provider request
+also respects `LLM_REQUEST_TIMEOUT_SECONDS` (default 8). These limits cover
+model processing. Uploads, database operations and gateway latency can add time.
+
+To check Gemini vision, send an authenticated `POST /api/v1/ai/internal/gemini/check`
+directly to the AI service with the `X-Internal-Token` header. The public
+gateway blocks this route. The check sends a synthetic blank JPEG using the
+chat schema, waits at most 12 seconds and can consume Gemini quota.
+Run it on demand. The normal health probes do not contact Gemini.
+
+| Response | Meaning |
+| --- | --- |
+| 200 | Gemini returned a valid structured response |
+| 401 | Missing or invalid internal token |
+| 409 | Another provider is selected |
+| 503 | Missing configuration or provider failure. Check the sanitized detail and service logs |
+
+Look for `operation=image`, `image_retry`, `interpretation`, `answer` or
+`gemini_check` in the logs. Reasons include `http_400`, `http_403`, `http_429`,
+`http_503`, `timeout`, `connection_error` and `invalid_response`.
+
 ## Semantic search and product vectors
 
 `intfloat/multilingual-e5-small` (384 dims, pinned revision) encodes queries

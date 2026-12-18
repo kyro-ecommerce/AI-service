@@ -5,10 +5,11 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
-from app.core import config
+from app.core import config, security
 from app.main import app
-from app.services import chat_nlu, chat_v2, llm_client
+from app.services import chat_image, chat_nlu, chat_v2, llm_client
 
 
 CHAT = "/api/v1/ai/chat"
@@ -266,6 +267,130 @@ async def test_only_gemini_503_retries(monkeypatch, gemini_retry, provider, stat
             await llm_client.generate("sys", "usr", http_client=client)
     assert len(requests) == 1
     gemini_retry.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path", [CHAT, CHAT + "/stream"])
+@pytest.mark.parametrize("status", [200, 400, 403, 429, 503])
+def test_image_failure_and_unclear_photo_are_distinct(monkeypatch, gemini_retry, caplog, path, status):
+    def respond(request):
+        if status != 200:
+            return httpx.Response(status, text="private upstream error")
+        text = json.dumps({"device": "unknown", "logo": "", "text": "", "os": ""})
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    mock = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(app.state, "http_client", mock, raising=False)
+    photo = chat_image.encode_jpeg(Image.new("RGB", (32, 32), "gray"))
+    response = TestClient(app).post(path, json={"message": "Máy gì?", "image_base64": photo})
+    assert response.status_code == 200
+    data = response.json() if path == CHAT else stream_events(response)
+    assert data["recommended_products"] == []
+    if status == 200:
+        assert "chưa đọc rõ hãng" in data["reply"]
+    else:
+        assert "Dịch vụ nhận diện ảnh" in data["reply"]
+        assert f"operation=image provider=gemini reason=http_{status}" in caplog.text
+    for secret in ("test-gemini-key", "private upstream error", photo):
+        assert secret not in caplog.text + response.text
+
+
+@pytest.mark.asyncio
+async def test_stalled_answer_uses_remaining_turn_budget(monkeypatch, caplog):
+    monkeypatch.setattr(chat_v2, "llm_client", llm_client)
+    monkeypatch.setattr(config, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-gemini-key")
+    closed = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        try:
+            yield "Câu chưa hoàn thành"
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(llm_client, "stream_text", stalled)
+    plan = await chat_v2.prepare_turn(
+        QUESTION, conversation_id=None, user_id=0, session_id="deadline", db=None,
+        limit=2, http_client=None,
+    )
+    plan.deadline = asyncio.get_running_loop().time() + 0.05
+    async with asyncio.timeout(1):
+        parts = [part async for part in chat_v2.answer_chunks(plan, QUESTION, None)]
+    assert parts == [plan.fallback] and closed.is_set()
+    assert "operation=answer provider=gemini reason=timeout" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{"candidates": []}, {"error": "private detail"}])
+async def test_missing_gemini_content_is_unavailable(gemini_retry, caplog, payload):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=payload)
+    )) as client:
+        assert await chat_image.read_device_label("ZmFrZS1qcGVn", client) is None
+    assert "reason=invalid_response" in caplog.text
+    assert "private detail" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gemini", "ollama"])
+async def test_image_timeout_keeps_an_initial_device(monkeypatch, provider, caplog):
+    monkeypatch.setattr(config, "LLM_PROVIDER", provider)
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(config, "LLM_TOTAL_BUDGET_SECONDS", 0.15)
+    calls = []
+
+    async def respond(request):
+        calls.append(request)
+        if provider == "ollama" and len(calls) == 1:
+            return ollama_reply('{"device":"laptop","logo":"","text":"","os":""}')
+        await asyncio.Event().wait()
+
+    photo = chat_image.encode_jpeg(Image.new("RGB", (32, 32)))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        label = await asyncio.wait_for(chat_image.read_device_label(photo, client), timeout=1)
+    assert "reason=timeout" in caplog.text
+    if provider == "ollama":
+        assert len(calls) == 2 and label.device == "laptop"
+    else:
+        assert len(calls) == 1 and label is None
+
+
+@pytest.mark.parametrize("status", [200, 403, 429])
+def test_internal_gemini_probe_is_protected_and_redacted(monkeypatch, gemini_retry, status, caplog):
+    monkeypatch.delitem(app.dependency_overrides, security.require_internal_request)
+    monkeypatch.setattr(security, "INTERNAL_API_TOKEN", "probe-test-token")
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        assert "inlineData" in json.loads(request.content)["contents"][0]["parts"][1]
+        if status != 200:
+            return httpx.Response(status, text="private upstream error")
+        text = '{"device":"unknown","logo":"","text":"","os":""}'
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    mock = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(app.state, "http_client", mock, raising=False)
+    client = TestClient(app)
+    path = "/api/v1/ai/internal/gemini/check"
+    assert client.post(path).status_code == 401
+    assert client.post(path, headers={"X-Internal-Token": "wrong"}).status_code == 401
+    headers = {"X-Internal-Token": "probe-test-token"}
+    monkeypatch.setattr(config, "LLM_PROVIDER", "ollama")
+    assert client.post(path, headers=headers).status_code == 409
+    monkeypatch.setattr(config, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "")
+    assert client.post(path, headers=headers).status_code == 503
+    assert calls == []
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "test-gemini-key")
+    result = client.post(path, headers=headers)
+    assert len(calls) == 1
+    if status == 200:
+        assert result.status_code == 200 and result.json()["status"] == "ok"
+    else:
+        assert result.status_code == 503 and result.json()["detail"] == f"http_{status}"
+    for secret in ("test-gemini-key", "probe-test-token", "private upstream error"):
+        assert secret not in result.text + caplog.text
 
 
 @pytest.mark.asyncio

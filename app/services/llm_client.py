@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import time
 from contextlib import aclosing
@@ -22,6 +23,29 @@ Provider = Literal["ollama", "gemini", "openrouter"]
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _GEMINI_RETRY_DELAYS = (1.0, 2.0)
+logger = logging.getLogger("ai-service.llm")
+
+
+def chat_deadline() -> float:
+    """One monotonic deadline per turn, including retries and streamed answers."""
+    return asyncio.get_running_loop().time() + min(30.0, config.LLM_TOTAL_BUDGET_SECONDS)
+
+
+def report_failure(operation: str, exc: Exception) -> str:
+    """Only log controlled values. Exception messages can contain credentials or input."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        reason = f"http_{exc.response.status_code}"
+    elif isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        reason = "timeout"
+    elif isinstance(exc, httpx.RequestError):
+        reason = "connection_error"
+    else:
+        reason = "invalid_response"
+    logger.warning(
+        "LLM failure operation=%s provider=%s reason=%s error=%s",
+        operation, configured_provider() or "none", reason, type(exc).__name__,
+    )
+    return reason
 
 
 def _retry_delay(response: httpx.Response, attempt: int) -> float:
@@ -62,6 +86,7 @@ async def _send(
                 delay = _retry_delay(response, attempt)
                 if loop.time() + delay >= deadline:
                     return response
+                logger.warning("Gemini HTTP 503 retry=%d delay=%.2fs", attempt + 1, delay)
                 await response.aclose()
                 await asyncio.sleep(delay)
                 attempt += 1
@@ -228,12 +253,14 @@ async def generate_json(
         payload["response_format"] = {"type": "json_object"}
 
     async def _post(client: httpx.AsyncClient) -> dict:
-        timeout = config.LLM_REQUEST_TIMEOUT_SECONDS
-        if image_base64:
-            timeout = max(timeout, 75.0)
-        response = await _send(client, provider, url, headers, payload, timeout=timeout)
+        response = await _send(
+            client, provider, url, headers, payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS
+        )
         response.raise_for_status()
-        text = _extract_text(provider, response.json()).strip()
+        text = _extract_text(provider, response.json())
+        if not isinstance(text, str):
+            raise ValueError("Expected text from structured response")
+        text = text.strip()
         if text.startswith("```"):
             text = text.strip("`").removeprefix("json").strip()
         value = json.loads(text)

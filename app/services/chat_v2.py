@@ -16,13 +16,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import AsyncIterator
 
 import httpx
 
-from app.core.config import LLM_TOTAL_BUDGET_SECONDS
 from app.core.privacy import redact_pii
 from app.core.taxonomy import fold, names_power_bank
 from app.repositories import conversation_repository as conversations
@@ -31,6 +31,7 @@ from app.schemas.consultation import ConsultationRequirements
 from app.schemas.conversation import ConversationState, StateUpdate, TurnInterpretation, apply_update, start_product_topic
 from app.schemas.product import Product
 from app.services import chat_image, chat_tools, llm_client, recommendation_tracking
+from app.services.llm_client import chat_deadline, report_failure
 from app.services.catalog_variant import VARIANT_SNAPSHOT_KEY, VariantEligibility, evaluate_product_variants
 from app.services.chat_nlu import asks_product_price, current_product_request, interpret_turn, parse_turn, product_attribute
 from app.services.consultation_core import capacity_gb
@@ -76,6 +77,7 @@ class TurnPlan:
     source: str = "database"
     llm_task: str = ""              # instruction for this intent
     positions: list[int] = field(default_factory=list)  # positions in the previous list (compare/question)
+    deadline: float | None = None
 
 
 # ---------------------------------------------------------------- helpers
@@ -643,7 +645,10 @@ def _identify_device(
 ) -> None:
     plan.state.awaiting_device_code = True
     if label is None:
-        plan.fallback = "Hiện mình chưa đọc được ảnh. Bạn thử lại hoặc nhập mã máy nhé."
+        plan.fallback = (
+            "Dịch vụ nhận diện ảnh hiện chưa khả dụng. "
+            "Bạn có thể nhập tên sản phẩm hoặc mã máy để mình tư vấn ngay, hoặc thử lại sau nhé."
+        )
         return
     result, exact = chat_image.match_label(label, catalog, plan.state, message)
     device = _DEVICE_NAMES.get(plan.state.category, "")
@@ -694,7 +699,7 @@ async def prepare_turn(
     http_client: httpx.AsyncClient | None,
     image_base64: str | None = None,
 ) -> TurnPlan:
-    deadline = asyncio.get_running_loop().time() + LLM_TOTAL_BUDGET_SECONDS
+    deadline = chat_deadline()
     conversation, (catalog_list, source) = await asyncio.gather(
         asyncio.to_thread(
             conversations.load_conversation, conversation_id, user_id=user_id, session_id=session_id
@@ -706,7 +711,7 @@ async def prepare_turn(
     device_label = None
     if image_base64:
         state = ConversationState(turns=state.turns, topic_started_at=state.turns)
-        device_label = await chat_image.read_device_label(image_base64, http_client)
+        device_label = await chat_image.read_device_label(image_base64, http_client, deadline=deadline)
         interpretation = parse_turn(message, state)
         interpretation.intent = "recommend"
         state = apply_update(state, interpretation.update)
@@ -721,7 +726,7 @@ async def prepare_turn(
                 message, state, conversation.history, deadline=deadline,
                 catalog_brands={p.brand for p in catalog_list if p.brand}, http_client=http_client,
             )
-    plan = TurnPlan(conversation, state, interpretation, source=source)
+    plan = TurnPlan(conversation, state, interpretation, source=source, deadline=deadline)
     intent = interpretation.intent
     k = max(1, min(limit, 6))
 
@@ -835,11 +840,18 @@ async def answer_chunks(
             stream = llm_client.stream_text(
                 system, "Tin nhắn của khách: " + redact_pii(message), http_client=http_client
             )
-            async for piece in _verified_stream(stream, plan):
-                produced = True
-                yield piece
+            # Bound model reads without cancelling the caller while it sends a chunk.
+            async with aclosing(stream):
+                verified = _verified_stream(stream, plan)
+                while True:
+                    async with asyncio.timeout_at(plan.deadline):
+                        piece = await anext(verified, None)
+                    if piece is None:
+                        break
+                    produced = True
+                    yield piece
         except Exception as exc:  # provider failure: fall back below
-            logger.warning("Chat prose stream failed (%s)", type(exc).__name__)
+            report_failure("answer", exc)
     if not produced:
         yield plan.fallback
     elif plan.catalog_summary:
