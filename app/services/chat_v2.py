@@ -642,17 +642,20 @@ def _identify_device(
     plan: TurnPlan, label: chat_image.DeviceLabel | None, catalog: list[Product], message: str, limit: int,
 ) -> None:
     plan.state.awaiting_device_code = True
-    ask_code = "Bạn gửi thêm mã máy hoặc ảnh rõ phần tem ghi model nhé."
     if label is None:
         plan.fallback = "Hiện mình chưa đọc được ảnh. Bạn thử lại hoặc nhập mã máy nhé."
         return
     result, exact = chat_image.match_label(label, catalog, plan.state, message)
     device = _DEVICE_NAMES.get(plan.state.category, "")
+    item = "máy" if plan.state.category in {"laptop", "phone", "tablet", "desktop"} else "sản phẩm"
+    ask_code = f"Bạn có thể gửi thêm mã {item} hoặc ảnh chụp rõ tem thông tin sản phẩm nhé!"
     if not label.logo.strip() and not label.text.strip():
         intro = f"Ảnh có vẻ là {device}, nhưng mình chưa nhận ra hãng." if device else (
             "Mình chưa đọc rõ hãng hoặc tên máy trong ảnh."
         )
-        plan.fallback = f"{intro} Bạn cho mình biết hãng và mã máy hoặc gửi ảnh rõ logo, tem model nhé."
+        plan.fallback = (
+            f"{intro} Bạn cho mình biết hãng và mã {item} hoặc gửi ảnh chụp rõ logo hay tem thông tin sản phẩm nhé!"
+        )
         return
     plan.products = list(result.candidates.values())[:min(3, limit)]
     if not plan.products:
@@ -669,11 +672,13 @@ def _identify_device(
     else:
         brands = {p.brand for p in plan.products}
         brand = brands.pop() if len(brands) == 1 else None
-        kind = " ".join(filter(None, [device or "sản phẩm của", brand]))
-        intro = f"Đây có vẻ là {kind}." if brand else "Có nhiều mẫu phù hợp."
+        kind = device or "sản phẩm"
+        intro = f"Đây có vẻ là {kind} của {brand}. " if brand else ""
+        count = "một mẫu" if len(plan.products) == 1 else "một số mẫu"
+        suggestion = f"{kind} {brand}" if brand else kind
         plan.fallback = (
-            f"{intro} Mình chưa xác định được chính xác model. {ask_code}\n"
-            "Bạn có thể tham khảo các mẫu dưới đây để đối chiếu."
+            f"{intro}Mình chưa xác định được chính xác mẫu {item}. {ask_code}\n\n"
+            f"Dưới đây là {count} {suggestion} bạn có thể tham khảo."
         )
 
 

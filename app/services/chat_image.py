@@ -1,5 +1,6 @@
 """Read device markings locally and match only catalog-backed identities."""
 
+import asyncio
 import base64
 import binascii
 import logging
@@ -7,7 +8,7 @@ import re
 from io import BytesIO
 
 import httpx
-from PIL import Image, ImageOps
+from PIL import Image, ImageEnhance, ImageOps
 from pydantic import BaseModel, Field
 
 from app.core.taxonomy import CATEGORY_NAMES, fold, product_category
@@ -36,11 +37,20 @@ def prepare_image(encoded: str) -> str:
             canvas = Image.new("RGB", rgba.size, "white")
             canvas.paste(rgba, mask=rgba.getchannel("A"))
             square = ImageOps.pad(canvas, (768, 768), color="white")
-            output = BytesIO()
-            square.save(output, format="JPEG", quality=90)
-            return base64.b64encode(output.getvalue()).decode("ascii")
+            return _encode_jpeg(square)
     except (binascii.Error, ValueError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("Hãy gửi ảnh tĩnh JPG, PNG hoặc WebP hợp lệ, tối đa 2048 px và 2 MB.") from exc
+
+
+def _encode_jpeg(image: Image.Image) -> str:
+    output = BytesIO()
+    image.save(output, format="JPEG", quality=90)
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def _increase_contrast(encoded: str) -> str:
+    with Image.open(BytesIO(base64.b64decode(encoded)), formats=["JPEG"]) as image:
+        return _encode_jpeg(ImageEnhance.Contrast(image).enhance(1.3))
 
 
 class DeviceLabel(BaseModel):
@@ -54,6 +64,27 @@ class VisionLabel(DeviceLabel):
 
 
 async def read_device_label(encoded: str, client: httpx.AsyncClient | None) -> DeviceLabel | None:
+    label = await _read_label_once(encoded, client)
+    if (
+        llm_client.configured_provider() != "ollama"
+        or label is None
+        or label.device not in CATEGORY_NAMES
+        or label.logo.strip()
+    ):
+        return label
+
+    # A faint logo can disappear on a reflective lid. Retry only the missing brand.
+    try:
+        enhanced = await asyncio.to_thread(_increase_contrast, encoded)
+    except (OSError, ValueError):
+        return label
+    retry = await _read_label_once(enhanced, client)
+    if retry and retry.device in ("", label.device) and retry.logo.strip():
+        label.logo = retry.logo.strip()
+    return label
+
+
+async def _read_label_once(encoded: str, client: httpx.AsyncClient | None) -> VisionLabel | None:
     schema = VisionLabel.model_json_schema()
     unknown_fields = "Return empty strings for unknown fields."
     unknown_device = "Leave empty for a standalone logo or label."
