@@ -12,7 +12,7 @@ Frontend React ──► Spring Cloud Gateway (:8080) ──► AI service FastA
                      │  rate limit 10 req/s/IP           ├──► ai_db  PostgreSQL + pgvector
                                                          ├──► Redis  (cache gợi ý)
 Catalog / Order services ──► RabbitMQ ──► consumer ─────►┘
-  product.* , order.created                              └──► Gemini / OpenRouter (tuỳ chọn)
+  product.* , order.created                              └──► Ollama / Qwen3.5-4B
 ```
 
 - **Backend DB** là nguồn dữ liệu chính. **ai_db** giữ bản sao catalog, các
@@ -113,7 +113,8 @@ Code chính:
 |---|---|---|
 | `DATABASE_URL`, `REDIS_URL`, `RABBITMQ_URL` | – | Kết nối hạ tầng |
 | `RUN_EVENT_CONSUMER_IN_API` | false | Chạy consumer trong process API |
-| `GEMINI_API_KEY` / `OPENROUTER_API_KEY` | rỗng | Không có key thì chat chạy tất định |
+| `LLM_PROVIDER` | `ollama` | Chọn `none` để dùng bộ phân tích theo luật và câu trả lời mẫu. `gemini` và `openrouter` cần API key tương ứng. |
+| `OLLAMA_BASE_URL`, `OLLAMA_MODEL` | `http://127.0.0.1:11434`, `qwen3.5:4b` | Máy chủ Ollama và model cho chatbot |
 | `LLM_TOTAL_BUDGET_SECONDS` | 12 | Ngân sách thời gian LLM cho mỗi lượt chat |
 | `EMBEDDING_MODEL_NAME`, `EMBEDDING_MODEL_REVISION` | – | Model encoder và revision cố định |
 | `EMBEDDING_WARMUP` | true | Nạp encoder lúc khởi động |

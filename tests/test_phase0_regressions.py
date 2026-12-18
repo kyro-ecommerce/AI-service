@@ -109,6 +109,7 @@ def test_api_does_not_start_consumer_by_default():
 
 # ------------------------------------------------------------ LLM client
 def test_llm_client_single_attempt_with_key_in_header_not_url(monkeypatch):
+    monkeypatch.setattr("app.core.config.LLM_PROVIDER", "gemini")
     monkeypatch.setattr("app.core.config.GEMINI_API_KEY", "secret-test-key")
     seen: list[httpx.Request] = []
 
@@ -128,6 +129,6 @@ def test_llm_client_single_attempt_with_key_in_header_not_url(monkeypatch):
 
 
 def test_llm_client_without_provider_returns_none(monkeypatch):
-    monkeypatch.setattr("app.core.config.GEMINI_API_KEY", "")
-    monkeypatch.setattr("app.core.config.OPENROUTER_API_KEY", "")
+    monkeypatch.setattr("app.core.config.LLM_PROVIDER", "none")
+    monkeypatch.setattr("app.core.config.GEMINI_API_KEY", "leftover-key")
     assert asyncio.run(llm_client.generate("s", "u", http_client=MagicMock())) is None

@@ -92,6 +92,8 @@ def test_cheaper_than_a_referenced_item_or_85_percent_of_the_average():
     assert chat_v2._cheaper_than(state, [3], catalog).budget_max == 16_999_999
     average = (14_000_000 + 15_200_000 + 17_000_000) / 3
     assert chat_v2._cheaper_than(state, [], catalog).budget_max == int(average * 0.85) // 100_000 * 100_000
+    budgeted = state.model_copy(update={"budget_max": 10_000_000})
+    assert chat_v2._cheaper_than(budgeted, [3], catalog).budget_max == 10_000_000
 
 
 # ------------------------------------------------------------ B4 similar price band

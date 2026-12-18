@@ -6,6 +6,7 @@ class ChatRequest(BaseModel):
     message: str = Field(
         ..., description="User question or purchase consultation request", min_length=1
     )
+    image_base64: str | None = None
     limit: int = Field(default=6, ge=1, le=10, description="Max number of recommended products")
     user_id: int | None = Field(default=0, description="Optional user ID for personalized history")
     session_id: str | None = Field(default=None, max_length=128)

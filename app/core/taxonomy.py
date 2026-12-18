@@ -70,6 +70,13 @@ def fold(value: str) -> str:
     )
 
 
+_POWER_BANK = re.compile(r"\b(?:sac du phong|pin du phong|power\s?bank)\b")
+
+
+def names_power_bank(text: str) -> bool:
+    return bool(_POWER_BANK.search(fold(text)))
+
+
 @lru_cache(maxsize=1)
 def _keyword_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
     pairs = []

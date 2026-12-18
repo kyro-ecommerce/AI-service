@@ -257,6 +257,16 @@ def test_new_category_drops_type_specific_slots():
     assert switched.ram_min is None and switched.budget_max == 20_000_000
 
 
+@pytest.mark.parametrize(("message", "intent", "category"), [
+    ("Màn hình đẹp hơn.", "recommend", None),
+    ("Có sạc nhanh không?", "product_question", None),
+    ("Đổi từ điện thoại sang laptop.", "recommend", "laptop"),
+])
+def test_follow_up_distinguishes_product_attributes_from_category_changes(message, intent, category):
+    parsed = parse_turn(message, ConversationState(category="phone", last_shown_ids=[3]))
+    assert (parsed.intent, parsed.update.category) == (intent, category)
+
+
 def test_headphones_stored_as_accessories_still_match_the_category():
     response = turn("tai nghe chống ồn")
     assert ids(response) == [6]

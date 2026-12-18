@@ -1,33 +1,100 @@
 """The one LLM client used by requirement interpretation and answer writing.
 
-Exactly one provider and one model per deployment: Gemini when
-``GEMINI_API_KEY`` is set, otherwise OpenRouter with ``OPENROUTER_MODEL``.
-No model cascade: a failure is reported to the caller, which owns the time
-budget and the deterministic fallback. Credentials go in headers, never URLs.
+Ollama is the default. The caller handles provider failure with a deterministic
+reply. Hosted providers require explicit selection and credentials.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
+import random
+import time
+from contextlib import aclosing
+from email.utils import parsedate_to_datetime
 from typing import Literal
 
 import httpx
 
 from app.core import config
 
-Provider = Literal["gemini", "openrouter"]
+Provider = Literal["ollama", "gemini", "openrouter"]
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+_GEMINI_RETRY_DELAYS = (1.0, 2.0)
+
+
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    """Respect Retry-After (seconds or HTTP date) and stagger concurrent retries."""
+    delay = _GEMINI_RETRY_DELAYS[attempt] + random.uniform(0, 0.25)
+    header = response.headers.get("Retry-After", "").strip()
+    if not header:
+        return delay
+    try:
+        if header.isdecimal():
+            return max(delay, float(header))
+        return max(delay, parsedate_to_datetime(header).timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        return delay
+
+
+async def _send(
+    client: httpx.AsyncClient, provider: Provider, url: str, headers: dict, payload: dict,
+    *, timeout: float, stream: bool = False,
+) -> httpx.Response:
+    """Share one Gemini deadline across attempts. Never replay a started stream."""
+    if provider != "gemini":
+        request = client.build_request("POST", url, headers=headers, json=payload, timeout=timeout)
+        return await client.send(request, stream=stream)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    attempt = 0
+    try:
+        async with asyncio.timeout_at(deadline):
+            while True:
+                request = client.build_request(
+                    "POST", url, headers=headers, json=payload, timeout=deadline - loop.time()
+                )
+                response = await client.send(request, stream=stream)
+                if response.status_code != 503 or attempt == len(_GEMINI_RETRY_DELAYS):
+                    return response
+                delay = _retry_delay(response, attempt)
+                if loop.time() + delay >= deadline:
+                    return response
+                await response.aclose()
+                await asyncio.sleep(delay)
+                attempt += 1
+    except TimeoutError as exc:
+        raise httpx.ReadTimeout("Gemini request deadline exceeded") from exc
 
 
 def configured_provider() -> Provider | None:
-    if config.GEMINI_API_KEY.strip():
+    if config.LLM_PROVIDER == "ollama" and config.OLLAMA_BASE_URL and config.OLLAMA_MODEL:
+        return "ollama"
+    if config.LLM_PROVIDER == "gemini" and config.GEMINI_API_KEY.strip():
         return "gemini"
-    if config.OPENROUTER_API_KEY.strip():
+    if config.LLM_PROVIDER == "openrouter" and config.OPENROUTER_API_KEY.strip():
         return "openrouter"
     return None
 
 
 def _request(provider: Provider, system: str, user: str, temperature: float, max_tokens: int):
+    if provider == "ollama":
+        return (
+            f"{config.OLLAMA_BASE_URL}/api/chat",
+            {},
+            {
+                "model": config.OLLAMA_MODEL,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "stream": False,
+                "think": False,
+                "options": {"temperature": temperature, "num_predict": max_tokens},
+            },
+        )
     if provider == "gemini":
         return (
             GEMINI_URL.format(model=config.GEMINI_MODEL),
@@ -54,9 +121,43 @@ def _request(provider: Provider, system: str, user: str, temperature: float, max
 
 
 def _extract_text(provider: Provider, data: dict) -> str:
+    if provider == "ollama":
+        if "error" in data or data.get("done") is not True or data.get("done_reason") == "length":
+            raise ValueError("Ollama did not complete the reply")
+        return data["message"]["content"]
     if provider == "gemini":
         return data["candidates"][0]["content"]["parts"][0]["text"]
     return data["choices"][0]["message"]["content"]
+
+
+def _ollama_schema(value):
+    """Convert the Gemini-style nullable keyword to standard JSON Schema."""
+    if isinstance(value, list):
+        return [_ollama_schema(item) for item in value]
+    if isinstance(value, dict):
+        schema = {key: _ollama_schema(item) for key, item in value.items() if key != "nullable"}
+        if value.get("nullable") and isinstance(schema.get("type"), str):
+            schema["type"] = [schema["type"], "null"]
+        return schema
+    return value
+
+
+def _gemini_schema(value):
+    """Strip JSON Schema keywords unsupported by Gemini's OpenAPI responseSchema."""
+    allowed = {"type", "format", "description", "nullable", "enum", "items", "properties", "required"}
+    if isinstance(value, list):
+        return [_gemini_schema(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if key not in allowed:
+                continue
+            if key == "properties" and isinstance(item, dict):
+                result[key] = {prop: _gemini_schema(prop_schema) for prop, prop_schema in item.items()}
+            else:
+                result[key] = _gemini_schema(item)
+        return result
+    return value
 
 
 async def generate(
@@ -79,8 +180,8 @@ async def generate(
     )
 
     async def _post(client: httpx.AsyncClient) -> str:
-        response = await client.post(
-            url, headers=headers, json=payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS
+        response = await _send(
+            client, provider, url, headers, payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS
         )
         response.raise_for_status()
         return _extract_text(provider, response.json()).strip()
@@ -97,33 +198,40 @@ async def generate_json(
     *,
     json_schema: dict | None = None,
     max_tokens: int | None = None,
+    image_base64: str | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict | None:
     """Structured output: a JSON object, ``None`` when no provider is configured.
 
-    Gemini gets ``responseMimeType=application/json`` (plus ``responseSchema``
-    when given); OpenRouter gets ``response_format=json_object``. The caller
-    must still validate the object: the provider is not trusted.
+    The caller validates the content against the user's message.
     """
-    import json
-
     provider = configured_provider()
-    if provider is None:
+    if provider is None or (image_base64 is not None and provider not in {"ollama", "gemini"}):
         return None
     url, headers, payload = _request(
         provider, system, user, 0.0, max_tokens or config.LLM_MAX_OUTPUT_TOKENS
     )
-    if provider == "gemini":
+    if provider == "ollama":
+        payload["format"] = _ollama_schema(json_schema) if json_schema else "json"
+        if image_base64 is not None:
+            payload["messages"][-1]["images"] = [image_base64]
+            payload["options"]["num_ctx"] = 4096
+    elif provider == "gemini":
+        if image_base64 is not None:
+            payload["contents"][0]["parts"].append(
+                {"inlineData": {"mimeType": "image/jpeg", "data": image_base64}}
+            )
         payload["generationConfig"]["responseMimeType"] = "application/json"
         if json_schema:
-            payload["generationConfig"]["responseSchema"] = json_schema
+            payload["generationConfig"]["responseSchema"] = _gemini_schema(json_schema)
     else:
         payload["response_format"] = {"type": "json_object"}
 
     async def _post(client: httpx.AsyncClient) -> dict:
-        response = await client.post(
-            url, headers=headers, json=payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS
-        )
+        timeout = config.LLM_REQUEST_TIMEOUT_SECONDS
+        if image_base64:
+            timeout = max(timeout, 75.0)
+        response = await _send(client, provider, url, headers, payload, timeout=timeout)
         response.raise_for_status()
         text = _extract_text(provider, response.json()).strip()
         if text.startswith("```"):
@@ -147,15 +255,16 @@ async def stream_text(
     max_tokens: int | None = None,
     http_client: httpx.AsyncClient | None = None,
 ):
-    """Yield text chunks as the provider produces them (SSE streaming).
-
-    Gemini: ``streamGenerateContent?alt=sse``; OpenRouter: ``stream=true``.
-    Yields nothing when no provider is configured; raises on HTTP errors.
-    """
-    import json
-
+    """Yield provider text for the chat pipeline's sentence checks."""
     provider = configured_provider()
     if provider is None:
+        return
+    if provider == "ollama":
+        # Read the complete answer so a late provider error can use the template
+        # before any model text has been sent to the user.
+        text = await generate(system, user, temperature=temperature, max_tokens=max_tokens, http_client=http_client)
+        if text:
+            yield text
         return
     url, headers, payload = _request(
         provider, system, user, temperature, max_tokens or config.LLM_MAX_OUTPUT_TOKENS
@@ -173,9 +282,10 @@ async def stream_text(
         return (choice.get("delta") or {}).get("content") or ""
 
     async def _iterate(client: httpx.AsyncClient):
-        async with client.stream(
-            "POST", url, headers=headers, json=payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS
-        ) as response:
+        response = await _send(
+            client, provider, url, headers, payload, timeout=config.LLM_REQUEST_TIMEOUT_SECONDS, stream=True
+        )
+        async with aclosing(response):
             response.raise_for_status()
             async for line in response.aiter_lines():
                 if not line.startswith("data:"):

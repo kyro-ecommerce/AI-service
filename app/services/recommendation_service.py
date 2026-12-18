@@ -4,7 +4,7 @@ import json
 
 from sqlalchemy.orm import Session
 from app.schemas.product import Product
-from app.schemas.recommendation import RecommendationResponse
+from app.schemas.recommendation import RecommendationItem, RecommendationResponse
 from app.services.recommendation.caching import get_cached_recommendation
 from app.services.recommendation.ranker import (
     _item,
@@ -84,6 +84,10 @@ def recommend_similar_products(
     limit: int = 5,
     target_variant_id: int | None = None,
     ranking_policy: str = "hybrid",
+    *,
+    cheaper_only: bool = False,
+    min_candidate_price: int | None = None,
+    max_candidate_price: int | None = None,
 ) -> RecommendationResponse | None:
     """Two-Stage Recommendation Pipeline for Similar Products with Cache."""
     target_product = find_product_by_id(products, target_product_id)
@@ -93,13 +97,21 @@ def recommend_similar_products(
     # A fresh hash does not make an already-cached DB snapshot fresh.
     fingerprint = _catalog_fingerprint(products)
     cache_key = f"rec_similar:{SIMILAR_SKU_POLICY_VERSION}:{ranking_policy}:{target_product_id}:{target_variant_id}:{limit}:{fingerprint}"
+    if cheaper_only:
+        cache_key += ":cheaper"
+    if min_candidate_price is not None or max_candidate_price is not None:
+        cache_key += f":budget:{min_candidate_price}:{max_candidate_price}"
 
     def _compute():
         # Suspect prices are never recommended; the target itself stays usable.
         pool = recommendable(products)
         if target_product not in pool:
             pool = [*pool, target_product]
-        return rank_similar_snapshot(pool, target_product, limit, target_variant_id=target_variant_id, ranking_policy=ranking_policy)
+        return rank_similar_snapshot(
+            pool, target_product, limit, target_variant_id=target_variant_id,
+            ranking_policy=ranking_policy, cheaper_only=cheaper_only,
+            min_candidate_price=min_candidate_price, max_candidate_price=max_candidate_price,
+        )
 
     return get_cached_recommendation(cache_key, _compute)
 
@@ -208,16 +220,16 @@ def recommend_personalized_products(
     limit: int = 5,
     db: Session | None = None,
 ) -> RecommendationResponse:
-    """Rank by collaborative signals when available, then fall back to the live profile."""
+    """Rank by collaborative signals and fill any remaining slots from the live profile."""
+    from datetime import datetime, timezone
     from app.services.recommendation.collaborative import load_user_item_model
 
     candidates = retrieve_candidates_for_trending(products=recommendable(products), limit=None)
     candidate_ids = {product.product_id for product in candidates}
     actor = f"user:{user_id}"
     model = load_user_item_model()
+    items: list[RecommendationItem] = []
     if model is not None and (cf_scores := model.collaborative_scores(actor, candidate_ids)):
-        from app.schemas.recommendation import RecommendationItem
-
         catalog = {product.product_id: product for product in candidates}
         ranked = model.rank(actor, candidate_ids, limit, hybrid=True)
         ranking_scores = model.scores(actor, candidate_ids, hybrid=True)
@@ -240,20 +252,25 @@ def recommend_personalized_products(
             )
             for product_id in ranked
         ]
-        return RecommendationResponse(
-            target_product_id=user_id,
-            strategy="hybrid_item_knn_popularity",
-            recommendations=items,
+    if len(items) < limit or not items:
+        now = datetime.now(timezone.utc)
+        rows = signals.load_rows(db, now - signals.PROFILE_WINDOW, user_id=user_id)
+        profile = signals.actor_profile(rows, actor, {p.product_id: p for p in products}, now)
+        popularity, _ = signals.global_signals(db)
+        if not items:
+            return rerank_personalized_by_profile(user_id, candidates, profile, popularity, limit)
+
+        excluded_ids = profile.purchased | {item.product_id for item in items}
+        remaining = [product for product in candidates if product.product_id not in excluded_ids]
+        fallback = rerank_personalized_by_profile(
+            user_id, remaining, profile, popularity, limit - len(items)
         )
+        items.extend(fallback.recommendations)
 
-    from datetime import datetime, timezone
-
-    now = datetime.now(timezone.utc)
-    rows = signals.load_rows(db, now - signals.PROFILE_WINDOW, user_id=user_id)
-    profile = signals.actor_profile(
-        rows, actor, {p.product_id: p for p in products}, now
+    return RecommendationResponse(
+        target_product_id=user_id,
+        strategy="hybrid_item_knn_popularity",
+        recommendations=items,
     )
-    popularity, _ = signals.global_signals(db)
-    return rerank_personalized_by_profile(user_id, candidates, profile, popularity, limit)
 
 
