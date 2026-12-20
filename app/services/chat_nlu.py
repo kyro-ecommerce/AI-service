@@ -466,7 +466,8 @@ async def interpret_turn(
             return _validated_llm_update(
                 raw, message, parsed, len(state.last_shown_ids), current_category=state.category,
             )
+        route.interpretation_error = "empty_response"
     except Exception as exc:  # never log prompts or provider bodies
-        report_failure("interpretation", exc, provider=route.provider)
+        route.interpretation_error = report_failure("interpretation", exc, provider=route.provider)
     parsed.llm_failed = provider == "ollama"
     return parsed

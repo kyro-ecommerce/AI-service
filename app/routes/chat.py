@@ -77,6 +77,7 @@ async def chat_consultation_stream(
     http_client = getattr(request.app.state, "http_client", None)
     generator = stream_turn(
         chat_req.message,
+        include_outcome=request.headers.get("X-Chat-Outcome") == "1",
         conversation_id=chat_req.conversation_id,
         user_id=identity.resolve(chat_req.user_id),
         session_id=chat_req.session_id,

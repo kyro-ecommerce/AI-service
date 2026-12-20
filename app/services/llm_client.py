@@ -112,6 +112,8 @@ class ChatRoute:
 
     provider: Provider | None
     deadline: float
+    interpretation_error: str | None = None
+    switch_reason: str | None = None
 
     async def run(self, send: Callable[[Provider | None], Awaitable[T]]) -> T:
         if not (
@@ -134,6 +136,7 @@ class ChatRoute:
         except (TimeoutError, httpx.TimeoutException):
             reason = "timeout"
         logger.warning("Chat switching from Ollama to Gemini reason=%s", reason)
+        self.switch_reason = reason
         self.provider = "gemini"
         return await send("gemini")
 

@@ -29,6 +29,53 @@ def stream_events(response):
     return events[0] | {"reply": "".join(event.get("content", "") for event in events)}
 
 
+@pytest.mark.parametrize(("case", "outcome", "reason", "public_reason"), [
+    ("ok", "model", "verified", None),
+    ("partial", "model", "timeout", None),
+    ("reset", "direct", "business_rule", None),
+    ("empty", "fallback", "empty_response", "empty_response"),
+    ("timeout", "fallback", "timeout", "timeout"),
+    ("quota", "fallback", "http_429", "rate_limited"),
+    ("busy", "fallback", "http_503", "unavailable"),
+    ("filtered", "fallback", "filtered", "filtered"),
+])
+def test_answer_outcome_is_per_turn_and_redacted(monkeypatch, caplog, case, outcome, reason, public_reason):
+    caplog.set_level("INFO", logger="uvicorn.error.chat")
+    monkeypatch.setattr(chat_v2, "llm_client", llm_client)
+    monkeypatch.setattr(config, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "private-api-key")
+
+    async def stream(*args, **kwargs):
+        if case in ("ok", "partial"):
+            yield MODEL_REPLY + " "
+        if case in ("partial", "timeout"):
+            raise httpx.ReadTimeout("private error")
+        if case in ("quota", "busy"):
+            response = httpx.Response(429 if case == "quota" else 503,
+                                      request=httpx.Request("GET", "https://example.test/private-url"))
+            response.raise_for_status()
+        if case == "filtered":
+            yield "private content. Mình gợi ý [Laptop Test 16GB](/product/999). "
+            yield "Bạn ưu tiên điều gì khi chọn máy?"
+
+    monkeypatch.setattr(llm_client, "stream_text", stream)
+    with TestClient(app) as client:
+        response = client.post(CHAT + "/stream", headers={"X-Chat-Outcome": "1"},
+                               json={"message": "Bắt đầu lại." if case == "reset" else QUESTION})
+    frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    receipt = frames[-1]["answer"]
+    assert receipt["outcome"] == outcome and receipt.get("reason") == public_reason
+    entries = [r.message for r in caplog.records if r.message.startswith("chat_answer ")]
+    assert len(entries) == 1 and receipt["turn_id"] in entries[0]
+    assert f"outcome={outcome} reason={reason}" in entries[0]
+    if case == "filtered":
+        assert receipt["rejected"] == "missing_link,product_reference,question"
+        assert "unknown_product_link:1" in entries[0]
+    assert "private" not in caplog.text + response.text
+    assert QUESTION not in entries[0]
+    assert ("15.000.000 VNĐ" in response.text) == (outcome == "fallback")
+
+
 @pytest.fixture
 def connect_ollama(monkeypatch):
     monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", False)
@@ -193,7 +240,8 @@ def test_vietnamese_chat_uses_template_on_ollama_failure(connect_ollama, monkeyp
 
 @pytest.mark.parametrize("path", [CHAT, CHAT + "/stream"])
 @pytest.mark.parametrize("failure", ["overload", "timeout", "answer_timeout", "both_fail"])
-def test_local_chat_fails_over_for_this_turn_only(monkeypatch, connect_ollama, path, failure):
+def test_local_chat_fails_over_for_this_turn_only(monkeypatch, connect_ollama, caplog, path, failure):
+    caplog.set_level("INFO", logger="uvicorn.error.chat")
     monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", True)
     calls = []
     recovered = False
@@ -223,15 +271,19 @@ def test_local_chat_fails_over_for_this_turn_only(monkeypatch, connect_ollama, p
     data = response.json() if path == CHAT else stream_events(response)
     assert response.status_code == 200
     if failure == "both_fail":
+        assert "outcome=fallback reason=interpretation_failed provider=gemini nlu_error=http_429" in caplog.text
         assert calls == ["ollama", "gemini"]
         assert "1 mẫu laptop" in data["reply"] and MODEL_REPLY not in data["reply"]
     else:
+        assert "outcome=model reason=verified provider=gemini" in caplog.text
         assert MODEL_REPLY in data["reply"]
         assert calls == ["ollama", "ollama" if failure == "answer_timeout" else "gemini", "gemini"]
     recovered = True
+    caplog.clear()
     calls.clear()
     client.post(path, json={"message": QUESTION})
     assert calls == ["ollama", "ollama"]
+    assert "provider=ollama nlu_error=none switch_reason=none" in caplog.text
 
 
 @pytest.mark.parametrize("path", [CHAT, CHAT + "/stream"])

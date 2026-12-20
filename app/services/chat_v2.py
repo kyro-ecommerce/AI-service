@@ -16,10 +16,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections import Counter
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import AsyncIterator, Literal
+from uuid import uuid4
 
 import httpx
 
@@ -43,6 +45,7 @@ from app.services.chat_nlu import (
 from app.services import chat_common
 
 logger = logging.getLogger("ai-service.chat-v2")
+turn_logger = logging.getLogger("uvicorn.error.chat")
 
 ASK_CATEGORY = "Bạn đang tìm loại sản phẩm nào, chẳng hạn như laptop, điện thoại hay tai nghe?"
 OFF_TOPIC = "Mình chỉ hỗ trợ tư vấn mua sắm tại Kyro Store. " + ASK_CATEGORY
@@ -58,6 +61,35 @@ SYSTEM_PROMPT = (
     "giá, hiệu năng, khả năng tương thích, ưu đãi, tồn kho, giao hàng hoặc chính sách. "
     "Không suy đoán từ tên máy hoặc từ yêu cầu của khách.\n"
 )
+
+
+@dataclass
+class AnswerTrace:
+    """Per-turn diagnostics. Never retain inputs, provider text or exception messages."""
+
+    turn_id: str = field(default_factory=lambda: uuid4().hex)
+    outcome: Literal["direct", "model", "fallback"] = "direct"
+    reason: str = "business_rule"
+    rejected: Counter[str] = field(default_factory=Counter)
+
+    def receipt(self) -> dict[str, str]:
+        # Only coarse, safe status codes for this caller's own streamed answer.
+        status: dict[str, str] = {"turn_id": self.turn_id, "outcome": self.outcome}
+        if self.outcome == "fallback":
+            status["reason"] = {
+                "http_429": "rate_limited", "http_503": "unavailable",
+                "timeout": "timeout", "connection_error": "connection_error",
+                "filtered": "filtered", "empty_response": "empty_response",
+                "invalid_response": "invalid_response", "interpretation_failed": "interpretation_failed",
+            }.get(self.reason, "service_error")
+            if self.reason == "filtered":
+                categories = {
+                    "wrong_count": "count", "unknown_product_link": "product_reference",
+                    "unapproved_question": "question", "question_without_intro": "question",
+                    "missing_product_link": "missing_link",
+                }
+                status["rejected"] = ",".join(sorted({categories.get(key, "format") for key in self.rejected}))
+        return status
 
 
 @dataclass
@@ -81,6 +113,7 @@ class TurnPlan:
     positions: list[int] = field(default_factory=list)  # positions in the previous list (compare/question)
     deadline: float | None = None
     route: ChatRoute | None = None
+    trace: AnswerTrace = field(default_factory=AnswerTrace)
 
 
 # ---------------------------------------------------------------- helpers
@@ -559,22 +592,30 @@ _INTRO = re.compile(
 )
 
 
-def sentence_ok(sentence: str, plan: TurnPlan) -> bool:
-    """Require an exact catalog name/ID pair for every product mention."""
+def _rejection_reason(sentence: str, plan: TurnPlan) -> str | None:
+    """Apply the same checks to the streamed response and its rejection counters."""
     sentence = sentence.strip()
     if sentence.endswith("?"):
-        return sentence in plan.follow_ups
+        return None if sentence in plan.follow_ups else "unapproved_question"
     if intro := _INTRO.fullmatch(sentence):
         count = intro[1].lower()
-        return (int(count) if count.isdigit() else _COUNT_WORDS[count]) == len(plan.products)
+        expected = int(count) if count.isdigit() else _COUNT_WORDS[count]
+        return None if expected == len(plan.products) else "wrong_count"
     if "@" in sentence:
-        return False
+        return "invalid_placeholder"
     links = {f"[{p.title}](/product/{p.product_id})" for p in plan.products}
     mentions = _LINK.findall(sentence)
-    return bool(
-        mentions and all(link in links for link in mentions)
-        and _SUGGESTION.fullmatch(_LINK.sub("@", sentence))
-    )
+    if not mentions:
+        return "missing_product_link"
+    if not all(link in links for link in mentions):
+        return "unknown_product_link"
+    if not _SUGGESTION.fullmatch(_LINK.sub("@", sentence)):
+        return "unapproved_wording"
+    return None
+
+
+def sentence_ok(sentence: str, plan: TurnPlan) -> bool:
+    return _rejection_reason(sentence, plan) is None
 
 
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
@@ -596,12 +637,16 @@ async def _verified_stream(chunks: AsyncIterator[str], plan: TurnPlan) -> AsyncI
     """Only send a follow-up after a verified introduction, at most once."""
     introduced = False
     async for sentence in _sentences(chunks):
-        if not sentence or not sentence_ok(sentence, plan):
+        if not sentence:
+            continue
+        if reason := _rejection_reason(sentence, plan):
+            plan.trace.rejected[reason] += 1
             continue
         if sentence in plan.follow_ups:
             if introduced:
                 yield " " + sentence
                 return
+            plan.trace.rejected["question_without_intro"] += 1
         elif not introduced:
             introduced = True
             yield sentence
@@ -842,8 +887,17 @@ async def answer_chunks(
     plan: TurnPlan, message: str, http_client: httpx.AsyncClient | None
 ) -> AsyncIterator[str]:
     """Verified LLM prose when there are facts and a provider; otherwise the fallback."""
-    produced = False
-    if plan.facts and not plan.interpretation.llm_failed and llm_client.configured_provider() is not None:
+    trace = plan.trace
+    route = plan.route
+    provider = llm_client.configured_provider()
+    if not plan.facts:
+        trace.outcome, trace.reason = "direct", "business_rule"
+    elif plan.interpretation.llm_failed:
+        trace.outcome, trace.reason = "fallback", "interpretation_failed"
+    elif provider is None:
+        trace.outcome, trace.reason = "fallback", "provider_unavailable"
+    else:
+        trace.outcome, trace.reason = "fallback", "empty_response"
         system = SYSTEM_PROMPT + chat_common.CATALOG_FACTS_POLICY + "NHIỆM VỤ: " + plan.llm_task + "\nDỮ KIỆN:\n" + plan.facts
         if plan.interpretation.intent == "recommend":
             message = current_product_request(message)
@@ -858,12 +912,23 @@ async def answer_chunks(
                     async with asyncio.timeout_at(plan.deadline):
                         piece = await anext(verified, None)
                     if piece is None:
+                        if trace.outcome == "fallback" and trace.rejected:
+                            trace.reason = "filtered"
                         break
-                    produced = True
+                    trace.outcome, trace.reason = "model", "verified"
                     yield piece
         except Exception as exc:  # provider failure: fall back below
-            report_failure("answer", exc, provider=plan.route.provider if plan.route else None)
-    if not produced:
+            # An interrupted stream after verified prose is not a template fallback.
+            trace.reason = report_failure("answer", exc, provider=route.provider if route else provider)
+    turn_logger.log(
+        logging.WARNING if trace.outcome == "fallback" else logging.INFO,
+        "chat_answer turn_id=%s intent=%s outcome=%s reason=%s provider=%s nlu_error=%s switch_reason=%s rejected=%s",
+        trace.turn_id, plan.interpretation.intent, trace.outcome, trace.reason,
+        (route.provider if route else provider) or "none",
+        (route and route.interpretation_error) or "none", (route and route.switch_reason) or "none",
+        ",".join(f"{key}:{count}" for key, count in trace.rejected.items()) or "none",
+    )
+    if trace.outcome != "model":
         yield plan.fallback
         if plan.follow_ups:
             yield "\n\n" + plan.follow_ups[0]
@@ -934,6 +999,7 @@ async def stream_turn(
     message: str, *, conversation_id: str | None, user_id: int, session_id: str | None,
     db=None, limit: int = 4, http_client: httpx.AsyncClient | None = None,
     image_base64: chat_image.PreparedImage | str | None = None,
+    include_outcome: bool = False,
 ) -> AsyncIterator[str]:
     import json
 
@@ -947,4 +1013,7 @@ async def stream_turn(
         reply_parts.append(chunk)
         yield f"data: {json.dumps({'type': 'chunk', 'content': chunk}, ensure_ascii=False)}\n\n"
     await finish_turn(plan, message, "".join(reply_parts).strip(), user_id=user_id, session_id=session_id)
-    yield f"data: {json.dumps({'type': 'done'})}\n\n"
+    done: dict[str, object] = {"type": "done"}
+    if include_outcome:
+        done["answer"] = plan.trace.receipt()
+    yield f"data: {json.dumps(done)}\n\n"
