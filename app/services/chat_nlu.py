@@ -27,7 +27,7 @@ from app.core.taxonomy import CATEGORY_NAMES, detect_categories, fold, names_pow
 from app.schemas.conversation import ConversationState, StateUpdate, TurnInterpretation, start_product_topic
 from app.services import llm_client
 from app.services.consultation_core import BRANDS, parse_requirements
-from app.services.llm_client import report_failure
+from app.services.llm_client import ChatRoute, report_failure
 
 _NUMBER = r"(\d+(?:[.,]\d+)?)"
 _MONEY_UNIT = r"(trieu|tr|cu|k|nghin|ngan)"
@@ -70,6 +70,14 @@ _SIMILAR = re.compile(r"\b(?:tuong tu|giong)\b")
 _ACCESSORY = re.compile(r"\b(?:phu kien|di kem|mua kem|dung kem|can mua gi them|mua them gi)\b")
 _QUESTION = re.compile(r"\b(?:bao nhieu|the nao|ra sao|co .{1,30} khong|thong so|cau hinh|nang khong|nang bao)\b|\?")
 _SCREEN = re.compile(r"\b(?:man hinh|tan so quet)\b")
+_CONFIGURATION = {
+    "CPU": re.compile(r"\b(?:cpu|chip|bo vi xu ly)\b"),
+    "GPU": re.compile(r"\b(?:gpu|card do hoa|card man hinh)\b"),
+    "RAM": re.compile(r"\bram\b"),
+    "bộ nhớ": re.compile(r"\b(?:rom|bo nho|o cung|luu tru)\b"),
+    "SSD": re.compile(r"\bssd\b"),
+    "pin": re.compile(r"\bpin\b(?! du phong)"),
+}
 _CHARGING = re.compile(r"\b(?:sac nhanh|cong suat sac)\b")
 _SHOP_REQUEST = re.compile(r"\b(?:tim|mua|goi y|tu van|chon)\b")
 _MONITOR_REQUEST = re.compile(
@@ -97,12 +105,23 @@ def current_product_request(message: str) -> str:
     return _SWITCH_CATEGORY.split(message, maxsplit=1)[-1]
 
 
+def requested_specs(message: str) -> list[str]:
+    folded = fold(message)
+    fields = [name for name, pattern in _CONFIGURATION.items() if pattern.search(folded)]
+    if _SCREEN.search(folded) and "card man hinh" not in folded:
+        fields.append("màn hình")
+    return fields
+
+
 def product_attribute(message: str) -> str | None:
     folded = fold(message)
     if _CHARGING.search(folded):
         return "fast_charging"
-    if _SCREEN.search(folded):
+    fields = requested_specs(message)
+    if "màn hình" in fields:
         return "screen"
+    if fields:
+        return "configuration"
     return None
 
 
@@ -213,7 +232,10 @@ def parse_turn(
     message = request
     folded = " ".join(fold(message).split())
     attribute = product_attribute(folded)
-    question = bool(_QUESTION.search(folded) or (attribute and _REFERENCE.search(folded)))
+    question = bool(
+        _QUESTION.search(folded) or (attribute and _REFERENCE.search(folded))
+        or (attribute == "configuration" and re.search(r"\b(?:gi|nao|may gb|bao lau|may gio)\b", folded))
+    )
     category_text = _CHARGING.sub(" ", folded)
     if _SCREEN.search(category_text) and not switching and not _MONITOR_REQUEST.search(category_text):
         other_devices = detect_categories(category_text) - {"monitor"}
@@ -403,11 +425,13 @@ async def interpret_turn(
     history: list[tuple[str, str]],
     *,
     deadline: float,
+    route: ChatRoute | None = None,
     catalog_brands: set[str] = frozenset(),
     http_client: httpx.AsyncClient | None = None,
 ) -> TurnInterpretation:
     parsed = parse_turn(message, state, catalog_brands=catalog_brands)
     provider = llm_client.configured_provider()
+    route = route or ChatRoute(provider, deadline)
     if parsed.intent in {"reset", "greeting", "policy", "off_topic"} or (
         parsed.intent == "product_question" and (asks_product_price(message) or product_attribute(message))
     ) or provider is None:
@@ -431,10 +455,11 @@ async def interpret_turn(
     try:
         timeout = min(remaining, config.LLM_REQUEST_TIMEOUT_SECONDS)
         raw = await asyncio.wait_for(
-            llm_client.generate_json(
+            route.run(lambda selected: llm_client.generate_json(
                 _LLM_SYSTEM, json.dumps(payload, ensure_ascii=False),
                 json_schema=_LLM_SCHEMA, max_tokens=400, http_client=http_client,
-            ),
+                provider=selected,
+            )),
             timeout=timeout if provider == "ollama" else min(timeout, 6.0),
         )
         if raw:
@@ -442,6 +467,6 @@ async def interpret_turn(
                 raw, message, parsed, len(state.last_shown_ids), current_category=state.category,
             )
     except Exception as exc:  # never log prompts or provider bodies
-        report_failure("interpretation", exc)
+        report_failure("interpretation", exc, provider=route.provider)
     parsed.llm_failed = provider == "ollama"
     return parsed

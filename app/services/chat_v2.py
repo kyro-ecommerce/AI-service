@@ -31,10 +31,14 @@ from app.schemas.consultation import ConsultationRequirements
 from app.schemas.conversation import ConversationState, StateUpdate, TurnInterpretation, apply_update, start_product_topic
 from app.schemas.product import Product
 from app.services import chat_image, chat_tools, llm_client, recommendation_tracking
-from app.services.llm_client import chat_deadline, report_failure
-from app.services.catalog_variant import VARIANT_SNAPSHOT_KEY, VariantEligibility, evaluate_product_variants
-from app.services.chat_nlu import asks_product_price, current_product_request, interpret_turn, parse_turn, product_attribute
-from app.services.consultation_core import capacity_gb
+from app.services.llm_client import ChatRoute, chat_deadline, report_failure
+from app.services.catalog_variant import (
+    VARIANT_SNAPSHOT_KEY, VariantEligibility, evaluate_product_variants, resolve_variant_capacities,
+    variants_from_product,
+)
+from app.services.chat_nlu import (
+    asks_product_price, current_product_request, interpret_turn, parse_turn, product_attribute, requested_specs,
+)
 # Module reference (not names) so the catalog loader can be swapped at runtime/tests.
 from app.services import chat_common
 
@@ -46,17 +50,14 @@ ASK_CATEGORY = (
 )
 OFF_TOPIC = "Mình chỉ hỗ trợ tư vấn mua sắm tại Kyro Store. " + ASK_CATEGORY
 SYSTEM_PROMPT = (
-    "Bạn là trợ lý tư vấn mua sắm thiết bị công nghệ của Kyro Store. Trả lời tiếng Việt, "
-    "tự nhiên, ngắn gọn (1-3 câu).\n"
-    "- Chỉ dùng DỮ KIỆN bên dưới; không thêm sản phẩm, thông số hay giá khác.\n"
-    "- Khi nhắc sản phẩm, viết [Tên sản phẩm](/product/ID).\n"
-    "- Hệ thống hiển thị giá từ catalog. Không tự viết số tiền, khoảng giá, mức chênh lệch "
-    "hoặc lặp số tiền ngân sách trong phần giải thích.\n"
-    "- Giải thích ngắn vì sao từng sản phẩm hợp với nhu cầu; có thể kết thúc bằng một câu hỏi "
-    "giúp thu hẹp lựa chọn.\n"
-    "- Hệ thống tự hiển thị thông số màn hình, pin, trọng lượng, kích thước và tình trạng thiếu dữ liệu. "
-    "Trong lời của bạn, không diễn giải, đánh giá hơn kém, ước lượng hay nhận xét dữ liệu thiếu về các thông số đó. "
-    "Không suy ra thời lượng sử dụng từ dung lượng pin.\n"
+    "Bạn là trợ lý tư vấn mua sắm của Kyro Store. Trả lời bằng tiếng Việt, tối đa hai câu.\n"
+    "- Gợi ý ngắn gọn theo dạng 'Bạn có thể tham khảo [Tên sản phẩm](/product/ID).' "
+    "Sao chép nguyên văn liên kết từ danh sách. Có thể nối hai liên kết bằng 'hoặc'.\n"
+    "- Hỏi thêm về ưu tiên của khách nếu cần, ví dụ 'Bạn ưu tiên điều gì khi chọn máy?' "
+    "hoặc 'Bạn muốn so sánh thêm về tiêu chí nào?'\n"
+    "- Backend tự hiển thị dữ kiện theo từng sản phẩm và cấu hình. Không tự viết thông số, "
+    "giá, hiệu năng, khả năng tương thích, ưu đãi, tồn kho, giao hàng hoặc chính sách. "
+    "Không suy đoán từ tên máy hoặc từ yêu cầu của khách.\n"
 )
 
 
@@ -78,6 +79,7 @@ class TurnPlan:
     llm_task: str = ""              # instruction for this intent
     positions: list[int] = field(default_factory=list)  # positions in the previous list (compare/question)
     deadline: float | None = None
+    route: ChatRoute | None = None
 
 
 # ---------------------------------------------------------------- helpers
@@ -101,48 +103,66 @@ def _battery_spec(product: Product) -> str | None:
     return None
 
 
-def _catalog_specs(product: Product) -> list[str]:
-    parts = []
-    if product.screen_size:
-        parts.append(f"màn hình {product.screen_size}")
-    if battery := _battery_spec(product):
-        parts.append(f"pin {battery}")
-    if product.weight:
-        parts.append(f"trọng lượng {product.weight}")
-    return parts
-
-
-def _configuration_specs(product: Product, variants: list | None) -> list[str]:
-    parts = []
+def _configuration_specs(product: Product, variants: list | None) -> dict[str, str]:
+    """Use only the selected SKU, never another configuration or a parent default."""
+    parts = {}
     if variants:
-        row = variants[0]
-        if getattr(row, "ram_gb", None):
-            parts.append(f"RAM {row.ram_gb}GB")
-        if getattr(row, "storage_gb", None):
-            parts.append(f"bộ nhớ {row.storage_gb}GB")
-        parts.append(f"SKU {row.sku}")
+        selected = variants[0]
+        try:
+            snapshot = next((
+                row for row in variants_from_product(product)
+                if row.variant_id == selected.variant_id and row.sku == selected.sku and row.active
+            ), None)
+        except ValueError:
+            return {}
+        if snapshot is None:
+            return {}
+        facts = resolve_variant_capacities(product, snapshot, policy="catalog_name_claims")
+        if facts.ram_gb:
+            parts["RAM"] = f"{facts.ram_gb}GB"
+        if facts.storage_gb:
+            parts["bộ nhớ"] = f"{facts.storage_gb}GB"
+        parts["SKU"] = snapshot.sku
+        technical = snapshot.technical_specs
+        cpu, gpu = (technical.cpu, technical.gpu) if technical else (None, None)
     else:
+        if (product.specs or {}).get(VARIANT_SNAPSHOT_KEY):
+            return {}
         if product.ram_capacity:
-            parts.append(f"RAM {product.ram_capacity}")
+            parts["RAM"] = product.ram_capacity
         if product.rom_capacity:
-            parts.append(f"bộ nhớ {product.rom_capacity}")
+            parts["bộ nhớ"] = product.rom_capacity
+        fields = {fold(key).strip(): value for key, value in (product.specs or {}).items()}
+        cpu = fields.get("cpu") or fields.get("bo vi xu ly")
+        gpu = fields.get("gpu") or fields.get("card do hoa")
+    for label, value in (("CPU", cpu), ("GPU", gpu)):
+        if isinstance(value, str) and value.strip() not in {"", "-", "0"}:
+            parts[label] = value.strip()
     return parts
 
 
-def _spec_line(product: Product, variants: list | None) -> str:
-    return ", ".join([*_configuration_specs(product, variants), *_catalog_specs(product)])
+def _spec_line(product: Product, variants: list | None, requested: list[str] | None = None) -> str:
+    fields = _configuration_specs(product, variants)
+    if product.screen_size:
+        fields["màn hình"] = product.screen_size
+    if battery := _battery_spec(product):
+        fields["pin"] = battery
+    if product.weight:
+        fields["trọng lượng"] = product.weight
+    parts = [f"{name} {value}" for name, value in fields.items()]
+    # Storage capacity alone is not evidence of an SSD.
+    missing = [name for name in requested or [] if name not in fields]
+    if missing:
+        parts.append("catalog chưa ghi nhận " + ", ".join(missing))
+    return ", ".join(parts)
 
 
 def _recommendation_specs(plan: TurnPlan) -> str:
     rows = []
     for product in plan.products:
-        catalog_specs = _catalog_specs(product)
-        if not catalog_specs:
-            continue
-        specs = ", ".join([
-            *_configuration_specs(product, plan.matched_variants.get(product.product_id)), *catalog_specs,
-        ])
-        rows.append(f"- [{product.title}](/product/{product.product_id}) · {specs}")
+        specs = _spec_line(product, plan.matched_variants.get(product.product_id))
+        if specs:
+            rows.append(f"- [{product.title}](/product/{product.product_id}) · {specs}")
     return "\n".join(["Thông số theo catalog", *rows]) if rows else ""
 
 
@@ -154,35 +174,28 @@ def _facts(plan: TurnPlan) -> str:
             + ", ".join(f"số {p}" for p in plan.positions)
             + " trong danh sách vừa gợi ý (chỉ các sản phẩm này được liệt kê bên dưới):"
         )
+    wanted = [*plan.state.soft_preferences, *([plan.state.usage] if plan.state.usage else [])]
     for index, product in enumerate(plan.products, start=1):
-        specs = ", ".join(_configuration_specs(product, plan.matched_variants.get(product.product_id)))
-        why = "; ".join(plan.reasons.get(product.product_id, []))
+        specs = _spec_line(product, plan.matched_variants.get(product.product_id))
+        unconfirmed = [w for w in wanted if fold(w) not in fold(specs)]
         label = plan.positions[index - 1] if len(plan.positions) >= index else index
         lines.append(
-            f"{label}. [{product.title}](/product/{product.product_id}) | Hãng: {product.brand or 'chưa rõ'}"
-            + (f" | {specs}" if specs else "")
-            + (f" | Lý do khớp: {why}" if why else "")
+            f"{label}. [{product.title}](/product/{product.product_id})"
+            + (f" | CHƯA có dữ liệu xác nhận: {', '.join(unconfirmed)}" if unconfirmed else "")
         )
     conditions = ", ".join(plan.state.chips()) or "chưa có"
-    wanted = [*plan.state.soft_preferences, *([plan.state.usage] if plan.state.usage else [])]
-    evidence = _evidence_text(plan)
-    unconfirmed = [w for w in wanted if fold(w) not in evidence]
-    note = (
-        "\nƯu tiên của khách mà catalog CHƯA có dữ liệu xác nhận: " + ", ".join(unconfirmed)
-        if unconfirmed else ""
-    )
     lines.append(
         f"Danh sách có đúng {len(plan.products)} sản phẩm; nếu nêu số lượng thì phải là "
         f"{len(plan.products)}."
     )
-    return f"Điều kiện hiện tại: {conditions}{note}\n" + "\n".join(lines)
+    return f"Điều kiện hiện tại: {conditions}\n" + "\n".join(lines)
 
 
-def _list_answer(plan: TurnPlan, intro: str) -> str:
+def _list_answer(plan: TurnPlan, intro: str, requested: list[str] | None = None) -> str:
     rows = [intro]
     for index, product in enumerate(plan.products, start=1):
         variants = plan.matched_variants.get(product.product_id)
-        specs = _spec_line(product, variants)
+        specs = _spec_line(product, variants, requested)
         if "mỏng nhẹ" in plan.state.soft_preferences and product.dimension:
             specs = ", ".join(filter(None, [specs, f"kích thước {product.dimension}"]))
         why = ", ".join(plan.reasons.get(product.product_id, []))
@@ -198,8 +211,8 @@ def _list_answer(plan: TurnPlan, intro: str) -> str:
     return "\n".join(rows)
 
 
-def _comparison_answer(plan: TurnPlan) -> str:
-    answer = _list_answer(plan, "So sánh theo giá và thông số trong catalog:")
+def _comparison_answer(plan: TurnPlan, message: str) -> str:
+    answer = _list_answer(plan, "So sánh theo giá và thông số trong catalog:", requested_specs(message))
     if len(plan.products) != 2:
         return answer
     a, b = plan.products
@@ -403,7 +416,7 @@ def _compare_or_question(plan: TurnPlan, catalog: dict[int, Product], message: s
         if not refs and plan.state.focused_product_id in shown:
             refs = [shown.index(plan.state.focused_product_id) + 1]
         if not refs:
-            label = "màn hình" if attribute == "screen" else "sạc nhanh"
+            label = {"screen": "màn hình", "fast_charging": "sạc nhanh"}.get(attribute, "cấu hình")
             plan.fallback = f"Bạn muốn hỏi về {label} của mẫu số mấy trong danh sách vừa gợi ý?"
             return
     if price_question and not refs and len(shown) > 1:
@@ -455,16 +468,13 @@ def _compare_or_question(plan: TurnPlan, catalog: dict[int, Product], message: s
         return
     if comparing:
         if len(plan.products) > 1:
-            plan.catalog_summary = _comparison_answer(plan)
+            plan.catalog_summary = _comparison_answer(plan, message)
             plan.fallback = plan.catalog_summary
-            plan.llm_task = (
-                "So sánh hãng, RAM và bộ nhớ theo dữ kiện. Phần giá và màn hình do hệ thống hiển thị. "
-                "Không bình luận về giá hoặc màn hình."
-            )
+            plan.llm_task = "Hỏi khách muốn ưu tiên tiêu chí nào khi so sánh."
         else:
             plan.fallback = _list_answer(plan, "Cần ít nhất hai mẫu để so sánh. Đây là mẫu hiện có:")
     elif price_question:
-        plan.fallback = _list_answer(plan, "Giá theo catalog:")
+        plan.fallback = _list_answer(plan, "Giá theo catalog:", requested_specs(message))
     elif attribute == "fast_charging":
         plan.fallback = "\n".join(_charging_answer(product) for product in plan.products)
     elif _BATTERY_RUNTIME.search(fold(message)):
@@ -472,148 +482,54 @@ def _compare_or_question(plan: TurnPlan, catalog: dict[int, Product], message: s
             "\nCatalog chưa ghi nhận thời lượng pin đo trong điều kiện sử dụng thực tế cho mẫu này."
         )
     else:
-        plan.llm_task = (
-            "Trả lời trực tiếp câu hỏi của khách về sản phẩm được hỏi, chỉ dựa trên dữ kiện; "
-            "nếu dữ kiện không có thông tin được hỏi thì nói rõ catalog chưa ghi nhận."
-        )
-        plan.fallback = _list_answer(plan, "Thông tin trong catalog:") + (
-            "\nThông số không có ở trên là catalog chưa ghi nhận."
-        )
+        plan.llm_task = "Mời khách đối chiếu sản phẩm với thông tin bên dưới."
+        requested = requested_specs(message)
+        plan.fallback = _list_answer(plan, "Thông tin trong catalog:", requested)
+        if not requested:
+            plan.fallback += "\nMình chưa thể xác nhận các thông tin khác ngoài dữ liệu trên."
         plan.catalog_summary = plan.fallback
 
 
 # ---------------------------------------------------------------- answer verification
-_LINK = re.compile(r"/product/(\d+)")
-# "hai lựa chọn", "3 mẫu" (folded text). "một lựa chọn" is usually an article
-# ("là một lựa chọn tốt"), and "thứ 2" / "số 2" / "2 mẫu đầu" are positions,
-# so those are not counts.
-_COUNT_WORDS = {
-    # "tư"/"sáu" are left out: folded they read "tu"/"sau" ("từ sản phẩm", "sau mẫu này").
-    "hai": 2, "ba": 3, "bon": 4, "nam": 5, "bay": 7, "tam": 8, "chin": 9, "muoi": 10,
-}
-_COUNT = re.compile(
-    r"(?<!thu )(?<!so )\b(\d+|" + "|".join(_COUNT_WORDS) + r")\s+"
-    r"(?:lua chon|mau|san pham|goi y|phuong an|chiec|model|ung vien)\b(?!\s+(?:dau|tren|cuoi))"
+_LINK = re.compile(r"\[[^\[\]\n]+\]\(/product/\d+\)")
+_COUNT_WORDS = {"một": 1, "hai": 2, "ba": 3, "bốn": 4, "năm": 5, "sáu": 6}
+
+# Only conversational text may come from the model. Match entire sentences,
+# including the parts after a disclaimer. Facts are rendered by the backend.
+_SUGGESTION = re.compile(
+    r"(?:mình (?:gợi ý|đề xuất)(?: bạn(?: tham khảo| cân nhắc)?)?|"
+    r"bạn (?:có thể|nên) (?:tham khảo|xem thêm|cân nhắc|đối chiếu)|hãy tham khảo|thử xem)"
+    r"[: ]+@(?:(?:, | và | hoặc | hay )@)*(?: nhé)?[.!]?", re.I,
+)
+_FOLLOW_UP = re.compile(
+    r"bạn (?:cần thêm gì không|(?:có )?muốn (?:mình )?(?:tư vấn|so sánh|xem|tìm hiểu)"
+    r"(?: thêm)?(?: về)? (?:gì|không|mẫu nào|sản phẩm nào|tiêu chí nào|thông tin gì|chi tiết hơn không)|"
+    r"(?:đang )?(?:ưu tiên|quan tâm(?: đến)?) (?:điều gì|tiêu chí nào|yếu tố nào|điểm nào)"
+    r"(?: nhất| hơn)?(?: khi chọn (?:máy|sản phẩm|laptop|điện thoại))?|"
+    r"(?:dự định |muốn )?(?:dùng|sử dụng) (?:máy|sản phẩm) (?:chủ yếu )?(?:để làm gì|cho nhu cầu gì))\?", re.I,
+)
+_INTRO = re.compile(
+    r"(?:mình gợi ý|có|dưới đây là) ([1-6]|một|hai|ba|bốn|năm|sáu) (?:lựa chọn|mẫu|sản phẩm)"
+    r"(?: sau| (?:rất )?phù hợp với bạn| để bạn tham khảo)?[.:]?", re.I,
 )
 
 
-def wrong_count(sentence: str, plan: TurnPlan) -> bool:
-    """The sentence states how many products there are, and the number differs
-    from the cards actually shown."""
-    for word in _COUNT.findall(fold(sentence)):
-        value = int(word) if word.isdigit() else _COUNT_WORDS[word]
-        if value != len(plan.products):
-            return True
-    return False
-
-
-_NUMBER_WORD = r"(?:mot|hai|ba|bon|tu|nam|lam|sau|bay|tam|chin|muoi|tram|ruoi)"
-_MONEY_TEXT = re.compile(
-    rf"\b(?:\d+(?:[.,]\d+)*|{_NUMBER_WORD})\s*(?:trieu\b|tr(?=\b|\d)|cu\b|nghin\b|ngan\b|vnd\b|usd\b|₫)"
-    r"|\b\d{2,}(?:[.,]\d+)*\s*(?:k|d)\b|(?:₫|\$)\s*\d|\b\d{1,3}(?:[., ]\d{3}){2,}\b"
-    rf"|(?<!danh )\bgia\b(?:\s+(?:ban|niem yet|khuyen mai|chi|la|khoang|tam|tu|duoi|tren|con))*"
-    rf"(?:\s*:\s*$|\s*:?\s*(?:\d|{_NUMBER_WORD}\b))"
-)
-_DONG_CURRENCY = re.compile(r"\bđồng\b(?!\s+(?:hồ|bộ|thời|ý|nhất|nghĩa)\b)")
-_COMPARISON_CATALOG_ONLY = re.compile(
-    r"\b(?:gia|ngan sach|re hon|dat hon|lon hon|nho hon)\b"
-)
-_CATALOG_FIELDS = re.compile(
-    r"\b(?:pin|thoi luong|sac nhanh|thoi gian (?:su dung|hoat dong)|(?:su dung|dung|hoat dong) (?:ca ngay|lau)|"
-    r"man hinh|tan so quet|ltpo|amoled|oled|promotion|kich thuoc|do mong|trong luong|can nang|"
-    r"mong nhe|gon nhe|sieu nhe|nang hon|nhe hon|mong hon|day hon|nhe (?:nhat|nha|can))\b"
-    r"|\d\s*(?:mah|wh|ah|hz|inch|kg|g|mm|cm)\b"
-)
-_CATALOG_GAP = re.compile(r"\b(?:catalog|du lieu)\b[^.!?\n]*\b(?:chua|khong) (?:co|ghi|cung cap|xac nhan|neu|du)\b")
-_EQUIVALENT = re.compile(r"\b(?:giong nhau|nhu nhau|tuong duong|bang nhau)\b")
-_MEMORY_TERMS = (
-    (re.compile(r"\bram\b"), "ram_gb", "ram_capacity"),
-    (re.compile(r"\b(?:bo nho|luu tru|ssd|rom|o cung)\b"), "storage_gb", "rom_capacity"),
-)
-_MEMORY_VALUE = re.compile(r"\s*(?:la\s+)?(\d+(?:[.,]\d+)?\s*(?:gb|tb))\b")
-
-
-# Attribute claims and the catalog terms that can support them (folded text).
-_CLAIMS: dict[str, tuple[str, ...]] = {
-    r"\bpin\b": ("pin ",),
-    r"\bmong nhe\b|\bsieu nhe\b|\bgon nhe\b": ("trong luong", "kg"),
-    r"\bchong on\b": ("chong on",),
-    r"\bman hinh dep\b|\bsac net\b|\bruc ro\b|\bhien thi dep\b": (
-        "oled", "amoled", "120 hz", "144 hz", "240 hz", "promotion",
-    ),
-    r"\bsac nhanh\b": ("sac nhanh",),
-    r"\bcamera\b|\bchup anh\b": ("camera",),
-    r"\bben bi\b|\bchong nuoc\b|\bkhang nuoc\b": ("chong nuoc", "ip6"),
-}
-_DISCLAIMER = re.compile(
-    r"chua co thong tin|chua ghi nhan|khong co du lieu|chua ro|chua xac nhan|chua co du lieu"
-)
-
-
-def _evidence_text(plan: TurnPlan) -> str:
-    """Folded catalog facts of the shown products (not the customer's wishes)."""
-    rows = []
-    for product in plan.products:
-        rows.append(product.title)
-        rows.append(_spec_line(product, plan.matched_variants.get(product.product_id)))
-        rows.append(product.description or "")
-        rows += list(product.tags or [])
-    return fold(" ".join(rows))
-
-
-def unsupported_claim(sentence: str, plan: TurnPlan) -> bool:
-    """True when the sentence asserts an attribute no shown product's facts support.
-
-    Sentences that say the catalog lacks the information are allowed.
-    """
-    folded = fold(sentence)
-    if _DISCLAIMER.search(folded):
+def sentence_ok(sentence: str, plan: TurnPlan) -> bool:
+    """Require an exact catalog name/ID pair for every product mention."""
+    sentence = sentence.strip()
+    if _FOLLOW_UP.fullmatch(sentence):
+        return True
+    if intro := _INTRO.fullmatch(sentence):
+        count = intro[1].lower()
+        return (int(count) if count.isdigit() else _COUNT_WORDS[count]) == len(plan.products)
+    if "@" in sentence:
         return False
-    comparing = plan.interpretation.intent == "compare"
-    equivalent = bool(_EQUIVALENT.search(folded))
-    linked_ids = {int(pid) for pid in _LINK.findall(sentence)}
-    for term, sku_slot, product_slot in _MEMORY_TERMS:
-        matches = list(term.finditer(folded))
-        written = {
-            capacity_gb(number[1]) for mention in matches
-            if (number := _MEMORY_VALUE.match(folded, mention.end()))
-        }
-        if not matches or not (comparing or equivalent or written):
-            continue
-        values = set()
-        for product in plan.products:
-            if linked_ids and product.product_id not in linked_ids:
-                continue
-            variants = plan.matched_variants.get(product.product_id, [])
-            values.add(getattr(variants[0], sku_slot) if variants else capacity_gb(getattr(product, product_slot)))
-        if not values or None in values or (equivalent and len(values) > 1) or (written and values != written):
-            return True
-    evidence = _evidence_text(plan)
-    return any(
-        re.search(pattern, folded) and not any(term in evidence for term in support)
-        for pattern, support in _CLAIMS.items()
+    links = {f"[{p.title}](/product/{p.product_id})" for p in plan.products}
+    mentions = _LINK.findall(sentence)
+    return bool(
+        mentions and all(link in links for link in mentions)
+        and _SUGGESTION.fullmatch(_LINK.sub("@", sentence))
     )
-
-
-def sentence_ok(sentence: str, plan: TurnPlan, *, block_catalog_restatements: bool = False) -> bool:
-    """Check claims and optionally reserve catalog fields for the backend-rendered summary."""
-    if unsupported_claim(sentence, plan) or wrong_count(sentence, plan):
-        return False
-    allowed_ids = {p.product_id for p in plan.products}
-    if any(int(pid) not in allowed_ids for pid in _LINK.findall(sentence)):
-        return False
-    prose = _DONG_CURRENCY.sub("vnd", _LINK.sub("", sentence.lower()))
-    folded = fold(prose)
-    for product in plan.products:
-        folded = folded.replace(fold(product.title), "")
-    if block_catalog_restatements:
-        if _CATALOG_FIELDS.search(folded) or _CATALOG_GAP.search(folded):
-            return False
-        if plan.interpretation.intent == "accessories_for" and "tuong thich" in folded:
-            return False
-    if plan.interpretation.intent == "compare" and _COMPARISON_CATALOG_ONLY.search(folded):
-        return False
-    return _MONEY_TEXT.search(folded) is None
 
 
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
@@ -626,10 +542,10 @@ async def _verified_stream(chunks: AsyncIterator[str], plan: TurnPlan) -> AsyncI
         buffer += chunk
         parts = _SENTENCE_END.split(buffer)
         for sentence in parts[:-1]:
-            if sentence.strip() and sentence_ok(sentence, plan, block_catalog_restatements=True):
+            if sentence.strip() and sentence_ok(sentence, plan):
                 yield sentence.strip() + " "
         buffer = parts[-1]
-    if buffer.strip() and sentence_ok(buffer, plan, block_catalog_restatements=True):
+    if buffer.strip() and sentence_ok(buffer, plan):
         yield buffer.strip()
 
 
@@ -687,6 +603,28 @@ def _identify_device(
         )
 
 
+# These topics have no verified source in the current catalog. Keep mixed
+# shopping requests intact and append the limitation to their results.
+_UNVERIFIED_TOPICS = (
+    (re.compile(r"\b(?:con hang|het hang|ton kho|san hang|con san|con bao nhieu (?:may|cai|chiec))\b"), "tồn kho"),
+    (re.compile(r"\b(?:bao hanh|doi tra)\b"), "chính sách bảo hành hoặc đổi trả"),
+    (re.compile(r"\b(?:giao hang|giao ngay|giao trong|giao hom nay|ship|freeship|van chuyen)\b"), "phí và thời gian giao hàng"),
+    (re.compile(r"\b(?:voucher|coupon|ma giam gia|khuyen mai|uu dai|qua tang)\b"), "ưu đãi áp dụng"),
+    (re.compile(
+        r"(?:\d\s*|\b)fps\b|\b(?:benchmark|game aaa|choi muot|chay muot|can duoc|max setting)\b"
+        r"|\b(?:choi|chay)\b.{0,50}\b(?:duoc khong|co muot|muot khong)\b"
+    ), "hiệu năng thực tế hoặc số FPS"),
+)
+
+
+def _unverified_answer(message: str) -> str:
+    folded = " ".join(fold(message).split())
+    topics = [label for pattern, label in _UNVERIFIED_TOPICS if pattern.search(folded)]
+    if not topics or chat_common.get_store_qa_response(folded):
+        return ""
+    return "Mình chưa có dữ liệu để xác nhận " + ", ".join(topics) + " cho cấu hình bạn hỏi."
+
+
 # ---------------------------------------------------------------- pipeline
 async def prepare_turn(
     message: str,
@@ -700,6 +638,7 @@ async def prepare_turn(
     image_base64: str | None = None,
 ) -> TurnPlan:
     deadline = chat_deadline()
+    route = ChatRoute(llm_client.configured_provider(), deadline)
     conversation, (catalog_list, source) = await asyncio.gather(
         asyncio.to_thread(
             conversations.load_conversation, conversation_id, user_id=user_id, session_id=session_id
@@ -709,6 +648,7 @@ async def prepare_turn(
     catalog = {p.product_id: p for p in catalog_list}
     state = conversation.state
     device_label = None
+    unverified = "" if image_base64 else _unverified_answer(message)
     if image_base64:
         state = ConversationState(turns=state.turns, topic_started_at=state.turns)
         device_label = await chat_image.read_device_label(image_base64, http_client, deadline=deadline)
@@ -721,12 +661,20 @@ async def prepare_turn(
             state = state.model_copy(update={"awaiting_device_code": False})
         if device_label:
             interpretation = TurnInterpretation(intent="recommend")
+        elif unverified and not (asks_product_price(message) or product_attribute(message)) and not re.search(
+            r"\b(?:tim|mua|tu van|goi y|so sanh|doi sang|xoa|reset)\b", fold(message),
+        ):
+            return TurnPlan(
+                conversation, state.model_copy(update={"turns": state.turns + 1}),
+                TurnInterpretation(intent="product_question"), fallback=unverified, source=source,
+                deadline=deadline, route=route,
+            )
         else:
             interpretation = await interpret_turn(
-                message, state, conversation.history, deadline=deadline,
+                message, state, conversation.history, deadline=deadline, route=route,
                 catalog_brands={p.brand for p in catalog_list if p.brand}, http_client=http_client,
             )
-    plan = TurnPlan(conversation, state, interpretation, source=source, deadline=deadline)
+    plan = TurnPlan(conversation, state, interpretation, source=source, deadline=deadline, route=route)
     intent = interpretation.intent
     k = max(1, min(limit, 6))
 
@@ -770,6 +718,10 @@ async def prepare_turn(
     else:
         plan.fallback = ASK_CATEGORY if not state.has_hard_slots else OFF_TOPIC
 
+    if unverified and intent not in {"reset", "policy"}:
+        if plan.products and intent == "recommend":
+            plan.fallback = _list_answer(plan, "Các mẫu để bạn tham khảo:")
+        plan.suffix = "\n".join(filter(None, [plan.suffix, unverified]))
     if intent in {"recommend", "similar_to", "accessories_for"}:
         if plan.products:
             tracked = await asyncio.to_thread(
@@ -838,7 +790,7 @@ async def answer_chunks(
             message = current_product_request(message)
         try:
             stream = llm_client.stream_text(
-                system, "Tin nhắn của khách: " + redact_pii(message), http_client=http_client
+                system, "Tin nhắn của khách: " + redact_pii(message), http_client=http_client, route=plan.route
             )
             # Bound model reads without cancelling the caller while it sends a chunk.
             async with aclosing(stream):
@@ -851,7 +803,7 @@ async def answer_chunks(
                     produced = True
                     yield piece
         except Exception as exc:  # provider failure: fall back below
-            report_failure("answer", exc)
+            report_failure("answer", exc, provider=plan.route.provider if plan.route else None)
     if not produced:
         yield plan.fallback
     elif plan.catalog_summary:

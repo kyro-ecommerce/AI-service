@@ -14,7 +14,7 @@ from app.services import chat_image, chat_nlu, chat_v2, llm_client
 
 CHAT = "/api/v1/ai/chat"
 QUESTION = "Tìm laptop dưới 20 triệu, RAM từ 16GB để học lập trình"
-MODEL_REPLY = "Mẫu này phù hợp với nhu cầu học lập trình của bạn."
+MODEL_REPLY = "Bạn ưu tiên điều gì khi chọn máy?"
 
 
 def ollama_reply(text):
@@ -29,6 +29,7 @@ def stream_events(response):
 
 @pytest.fixture
 def connect_ollama(monkeypatch):
+    monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", False)
     monkeypatch.setattr(chat_nlu, "llm_client", llm_client)
     monkeypatch.setattr(chat_v2, "llm_client", llm_client)
     monkeypatch.setattr(config, "LLM_PROVIDER", "ollama")
@@ -94,6 +95,67 @@ def test_vietnamese_chat_uses_ollama_and_follows_up_with_catalog_price(connect_o
     assert len(requests) == 2
 
 
+@pytest.mark.parametrize("provider", ["ollama", "gemini", "failover"])
+@pytest.mark.parametrize("path", [CHAT, CHAT + "/stream"])
+def test_only_verified_prose_survives_each_provider(monkeypatch, connect_ollama, provider, path):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "gemini" if provider == "gemini" else "ollama")
+    monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", True)
+    temperatures = []
+    unsafe = "Máy này bảo hành 24 tháng. Máy sử dụng chip Intel Core i9. "
+    answer = unsafe + MODEL_REPLY + " Có sẵn hàng và giao ngay."
+
+    def respond(request):
+        payload = json.loads(request.content)
+        if request.url.host == "ollama.test":
+            if "format" in payload:
+                return ollama_reply('{"intent":"recommend"}')
+            temperatures.append(("ollama", payload["options"]["temperature"]))
+            return httpx.Response(503) if provider == "failover" else ollama_reply(answer)
+
+        def gemini(text):
+            return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+
+        if "responseSchema" in payload["generationConfig"]:
+            return httpx.Response(200, json=gemini('{"intent":"recommend"}'))
+        temperatures.append(("gemini", payload["generationConfig"]["temperature"]))
+        if "streamGenerateContent" in request.url.path:
+            frames = [f"data: {json.dumps(gemini(s))}\n\n" for s in (answer[:15], answer[15:])]
+            return httpx.Response(200, text="".join(frames))
+        return httpx.Response(200, json=gemini(answer))
+
+    mock = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(app.state, "http_client", mock, raising=False)
+    response = TestClient(app).post(path, json={"message": QUESTION})
+    data = response.json() if path == CHAT else stream_events(response)
+    expected = ["ollama", "gemini"] if provider == "failover" else [provider]
+    assert temperatures == [(name, 0.1) for name in expected]
+    intro, summary = data["reply"].split("Thông số theo catalog")
+    assert intro.strip() == MODEL_REPLY
+    assert summary.strip() == "- [Laptop Test 16GB](/product/1) · RAM 16GB"
+
+
+@pytest.mark.parametrize("path", [CHAT, CHAT + "/stream"])
+def test_gemini_primary_never_calls_ollama_on_failure(monkeypatch, connect_ollama, path):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", True)
+    hosts = []
+
+    def respond(request):
+        hosts.append(request.url.host)
+        if "responseSchema" in json.loads(request.content)["generationConfig"]:
+            return httpx.Response(200, json={"candidates": [
+                {"content": {"parts": [{"text": '{"intent":"recommend"}'}]}},
+            ]})
+        raise httpx.ReadTimeout("Gemini timed out", request=request)
+
+    mock = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(app.state, "http_client", mock, raising=False)
+    response = TestClient(app).post(path, json={"message": QUESTION})
+    data = response.json() if path == CHAT else stream_events(response)
+    assert hosts == ["generativelanguage.googleapis.com"] * 2
+    assert "Các lựa chọn đáp ứng" in data["reply"] and "15.000.000 VNĐ" in data["reply"]
+
+
 @pytest.mark.parametrize("failure", [
     "unreachable", "timeout", "invalid_json", "model_unavailable", "answer_timeout", "truncated_reply",
 ])
@@ -127,7 +189,84 @@ def test_vietnamese_chat_uses_template_on_ollama_failure(connect_ollama, monkeyp
     assert len(requests) == (2 if failure in {"answer_timeout", "truncated_reply"} else 1)
 
 
+@pytest.mark.parametrize("path", [CHAT, CHAT + "/stream"])
+@pytest.mark.parametrize("failure", ["overload", "timeout", "answer_timeout", "both_fail"])
+def test_local_chat_fails_over_for_this_turn_only(monkeypatch, connect_ollama, path, failure):
+    monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", True)
+    calls = []
+    recovered = False
+
+    def respond(request):
+        payload = json.loads(request.content)
+        if request.url.host == "ollama.test":
+            calls.append("ollama")
+            assert "x-goog-api-key" not in request.headers
+            if recovered or (failure == "answer_timeout" and "format" in payload):
+                return ollama_reply('{"intent":"recommend"}' if "format" in payload else MODEL_REPLY)
+            if failure in {"timeout", "answer_timeout"}:
+                raise httpx.ReadTimeout("busy")
+            return httpx.Response(503)
+        assert request.url.host == "generativelanguage.googleapis.com"
+        assert request.headers["x-goog-api-key"] == "legacy-key"
+        calls.append("gemini")
+        if failure == "both_fail":
+            return httpx.Response(429)
+        text = '{"intent":"recommend"}' if "responseSchema" in payload["generationConfig"] else MODEL_REPLY
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    mock = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(app.state, "http_client", mock, raising=False)
+    client = TestClient(app)
+    response = client.post(path, json={"message": QUESTION})
+    data = response.json() if path == CHAT else stream_events(response)
+    assert response.status_code == 200
+    if failure == "both_fail":
+        assert calls == ["ollama", "gemini"]
+        assert "Các lựa chọn đáp ứng" in data["reply"] and MODEL_REPLY not in data["reply"]
+    else:
+        assert MODEL_REPLY in data["reply"]
+        assert calls == ["ollama", "ollama" if failure == "answer_timeout" else "gemini", "gemini"]
+    recovered = True
+    calls.clear()
+    client.post(path, json={"message": QUESTION})
+    assert calls == ["ollama", "ollama"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["slow", "overload", "bad_request", "missing_key", "both_fail"])
+async def test_image_failover_rebuilds_gemini_schema(monkeypatch, connect_ollama, failure):
+    monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", True)
+    monkeypatch.setattr(config, "LLM_TOTAL_BUDGET_SECONDS", 0.4)
+    if failure == "missing_key":
+        monkeypatch.setattr(config, "GEMINI_API_KEY", "")
+    calls = []
+
+    async def respond(request):
+        calls.append(request.url.host)
+        if request.url.host == "ollama.test":
+            if failure == "slow":
+                await asyncio.Event().wait()
+            return httpx.Response(400 if failure == "bad_request" else 429)
+        payload = json.loads(request.content)
+        assert payload["contents"][0]["parts"][1]["inlineData"]["data"] == "ZmFrZS1qcGVn"
+        schema = payload["generationConfig"]["responseSchema"]
+        assert schema["properties"]["device"]["enum"][0] == "unknown"
+        if failure == "both_fail":
+            return httpx.Response(403)
+        text = '{"device":"laptop","logo":"Apple","text":"","os":""}'
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        label = await chat_image.read_device_label("ZmFrZS1qcGVn", client)
+    if failure in {"bad_request", "missing_key"}:
+        assert calls == ["ollama.test"] and label is None
+    else:
+        assert calls == ["ollama.test", "generativelanguage.googleapis.com"]
+        assert (label is None) if failure == "both_fail" else (label.logo == "Apple")
+
+
 def test_gemini_reads_product_image_with_inline_data_and_clean_schema(monkeypatch):
+    monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", True)
     from app.services import chat_image
 
     monkeypatch.setattr(config, "LLM_PROVIDER", "gemini")
@@ -334,6 +473,7 @@ async def test_missing_gemini_content_is_unavailable(gemini_retry, caplog, paylo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["gemini", "ollama"])
 async def test_image_timeout_keeps_an_initial_device(monkeypatch, provider, caplog):
+    monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", False)
     monkeypatch.setattr(config, "LLM_PROVIDER", provider)
     monkeypatch.setattr(config, "GEMINI_API_KEY", "test-gemini-key")
     monkeypatch.setattr(config, "LLM_TOTAL_BUDGET_SECONDS", 0.15)

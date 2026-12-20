@@ -98,16 +98,17 @@ def _plan(products, **state):
 def test_battery_claim_without_battery_data_is_dropped():
     plan = _plan([Product(product_id=14, title="MacBook Air M2", category_name="laptop", original_price=29_130_600)])
     assert not chat_v2.sentence_ok("[MacBook Air M2](/product/14) pin trâu, hợp lập trình.", plan)
-    assert chat_v2.sentence_ok("Catalog chưa có thông tin pin của [MacBook Air M2](/product/14).", plan)
+    assert not chat_v2.sentence_ok("Catalog chưa có thông tin pin của [MacBook Air M2](/product/14).", plan)
 
 
-def test_claims_backed_by_catalog_facts_are_kept():
+def test_only_backend_renders_catalog_facts():
     plan = _plan([Product(product_id=20, title="ROG Zephyrus G14", category_name="laptop",
                           screen_size="14 inch - 120Hz (OLED)", battery_capacity="76 Wh",
                           original_price=35_091_000)])
     sentence = "Máy có pin 76 Wh và màn hình đẹp."
-    assert chat_v2.sentence_ok(sentence, plan)
-    assert not chat_v2.sentence_ok(sentence, plan, block_catalog_restatements=True)
+    assert not chat_v2.sentence_ok(sentence, plan)
+    summary = chat_v2._recommendation_specs(plan)
+    assert "pin 76 Wh" in summary and "màn hình 14 inch - 120Hz (OLED)" in summary
 
 
 def test_facts_tell_the_model_which_wishes_are_unconfirmed():
@@ -145,7 +146,7 @@ def test_sentence_with_a_wrong_product_count_is_dropped():
     assert chat_v2.sentence_ok("Mình gợi ý 3 mẫu sau.", plan)
 
 
-def test_positions_and_articles_are_not_counts():
+def test_positions_and_articles_cannot_bypass_prose_validation():
     plan = _three()
     for sentence in (
         "Cái thứ 2 mẫu này nhẹ hơn.",
@@ -154,7 +155,7 @@ def test_positions_and_articles_are_not_counts():
         "Hai mẫu đầu có giá gần nhau.",
         "Lợi ích từ sản phẩm này rõ ràng.",
     ):
-        assert chat_v2.sentence_ok(sentence, plan), sentence
+        assert not chat_v2.sentence_ok(sentence, plan), sentence
 
 
 def test_facts_state_the_exact_count():

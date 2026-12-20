@@ -72,27 +72,31 @@ async def read_device_label(
         return None
     if deadline is None:
         deadline = llm_client.chat_deadline()
+    route = llm_client.ChatRoute(provider, deadline)
     label = None
     try:
         # Both reads share one deadline. A failed retry must not erase the first read.
         async with asyncio.timeout_at(deadline):
-            label = await request_vision_label(encoded, client)
-            if provider == "ollama" and label.device in CATEGORY_NAMES and not label.logo.strip():
+            label = await route.run(lambda selected: request_vision_label(encoded, client, selected))
+            if route.provider == "ollama" and label.device in CATEGORY_NAMES and not label.logo.strip():
                 enhanced = await asyncio.to_thread(_increase_contrast, encoded)
-                retry = await request_vision_label(enhanced, client)
+                retry = await route.run(lambda selected: request_vision_label(enhanced, client, selected))
                 if retry.device in ("", label.device) and retry.logo.strip():
                     label.logo = retry.logo.strip()
     except (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError, OSError) as exc:
-        llm_client.report_failure("image_retry" if label else "image", exc)
+        llm_client.report_failure("image_retry" if label else "image", exc, provider=route.provider)
     return label
 
 
-async def request_vision_label(encoded: str, client: httpx.AsyncClient | None) -> VisionLabel:
+async def request_vision_label(
+    encoded: str, client: httpx.AsyncClient | None, provider: llm_client.Provider | None = None,
+) -> VisionLabel:
     """One structured image request. The caller handles errors and the overall deadline."""
     schema = VisionLabel.model_json_schema()
     unknown_fields = "Return empty strings for unknown fields."
     unknown_device = "Leave empty for a standalone logo or label."
-    if llm_client.configured_provider() == "gemini":
+    provider = provider or llm_client.configured_provider()
+    if provider == "gemini":
         # Gemini rejects empty enum members. Keep the sentinel on the wire only.
         schema["properties"]["device"]["enum"] = ["unknown", *CATEGORY_NAMES]
         unknown_fields = "Use 'unknown' for an unknown device and empty strings for other unknown fields."
@@ -114,6 +118,7 @@ async def request_vision_label(encoded: str, client: httpx.AsyncClient | None) -
         image_base64=encoded,
         max_tokens=180,
         http_client=client,
+        provider=provider,
     )
     label = VisionLabel.model_validate(result)
     if label.device == "unknown":

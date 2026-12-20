@@ -159,8 +159,9 @@ def _plan(products):
 
 def test_sentences_with_unknown_links_or_prices_are_dropped():
     plan = _plan(CATALOG[:2])
-    assert chat_v2.sentence_ok("[Dell](/product/1) có RAM 16GB.", plan)
-    assert chat_v2.sentence_ok("Bạn có muốn tìm một đồng hồ?", plan)
+    assert chat_v2.sentence_ok("Mình gợi ý [Laptop Dell Inspiron 16GB](/product/1).", plan)
+    assert chat_v2.sentence_ok("Bạn ưu tiên điều gì khi chọn máy?", plan)
+    assert not chat_v2.sentence_ok("[Dell](/product/1) có RAM 16GB.", plan)
     assert not chat_v2.sentence_ok("[Dell](/product/1) giá 18.000.000 VNĐ.", plan)
     assert not chat_v2.sentence_ok("Máy này khoảng 18 triệu.", plan)
     assert not chat_v2.sentence_ok("Xem thêm [Mac](/product/4).", plan)
@@ -185,7 +186,8 @@ def test_verified_stream_keeps_good_sentences_and_drops_invented_ones():
         return "".join([c async for c in chat_v2._verified_stream(chunks(), plan)])
 
     text = asyncio.run(collect())
-    assert "RAM 16GB" in text and "Bạn cần thêm gì" in text and "9 triệu" not in text
+    assert text == "Bạn cần thêm gì không?"
+    assert "[Laptop Dell Inspiron 16GB](/product/1) · RAM 16 GB" in chat_v2._recommendation_specs(plan)
 
 
 @pytest.mark.parametrize("path", ["/chat", "/chat/stream"])
@@ -214,7 +216,10 @@ def test_llm_prose_is_used_and_money_is_filtered_for_both_apis(monkeypatch, path
     else:
         cards = response.json()["recommended_products"]
         reply = response.json()["reply"]
-    assert reply.strip() == "Mình gợi ý [Laptop Asus Vivobook 16GB](/product/2)."
+    assert reply.startswith("Mình gợi ý [Laptop Asus Vivobook 16GB](/product/2).")
+    assert "19,5 triệu" not in reply and "20 triệu" not in reply
+    for card in cards:
+        assert f"[{card['title']}](/product/{card['product_id']}) · RAM 16 GB" in reply
     assert {card["product_id"]: card["minSalePrice"] for card in cards} == {1: 18_000_000, 2: 19_500_000}
 
 

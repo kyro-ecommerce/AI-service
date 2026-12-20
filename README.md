@@ -35,8 +35,11 @@ set `OLLAMA_BASE_URL_IN_DOCKER` in the Compose project's environment if Ollama
 uses an address other than `http://host.docker.internal:11434`, and make sure
 Ollama accepts connections from the AI container. Use `LLM_PROVIDER=none` for
 the parser and reply templates. The `gemini` and `openrouter` providers require
-explicit selection and their respective API key. When Ollama fails, the chat
-uses the parser or the prepared reply template for that turn.
+explicit selection and their respective API key. With `LLM_PROVIDER=ollama`,
+set `OLLAMA_GEMINI_FALLBACK=true` and provide `GEMINI_API_KEY` to allow chat
+text and photos to go to Gemini on timeout or HTTP 408, 429, 503 or 504.
+Ollama gets half the available request budget when this option is enabled.
+The next turn starts with Ollama again. If both fail, chat uses its templates.
 
 After reviewing and approving the target DB, apply migrations and start the API:
 
@@ -123,7 +126,7 @@ Lists are tracked as `chat_v2_hybrid`. Evaluate with
 
 Keep `LLM_PROVIDER=ollama` for local Qwen. On production, set
 `LLM_PROVIDER=gemini`, `GEMINI_MODEL` and `GEMINI_API_KEY` in the AI service
-environment. A failed call never switches providers.
+environment. Gemini as the primary provider never switches to Ollama.
 
 Chat model calls share `LLM_TOTAL_BUDGET_SECONDS` (default 12 seconds, capped
 at 30) across interpretation, streaming and retries. Each provider request

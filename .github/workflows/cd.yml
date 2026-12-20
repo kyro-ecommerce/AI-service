@@ -98,6 +98,14 @@ jobs:
 
           "${COMPOSE_CMD[@]}" up -d --no-build --wait postgres redis rabbitmq
           "${COMPOSE_CMD[@]}" pull ai-service
+          # Check the effective production settings before replacing the running API.
+          "${COMPOSE_CMD[@]}" run --rm --no-deps -T ai-service python -c '
+          from app.core import config
+          from app.services.llm_client import configured_provider
+          if configured_provider() != "gemini" or not config.GEMINI_MODEL.strip():
+              raise SystemExit("Production chat requires Gemini with a configured key and model")
+          print("Production chat provider: gemini")
+          '
           "${COMPOSE_CMD[@]}" up -d --no-build --no-deps --wait ai-service
           docker image prune -f
           "${COMPOSE_CMD[@]}" ps ai-service

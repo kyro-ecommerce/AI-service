@@ -12,14 +12,16 @@ import logging
 import random
 import time
 from contextlib import aclosing
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Literal
+from typing import Awaitable, Callable, Literal, TypeVar
 
 import httpx
 
 from app.core import config
 
 Provider = Literal["ollama", "gemini", "openrouter"]
+T = TypeVar("T")
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _GEMINI_RETRY_DELAYS = (1.0, 2.0)
@@ -31,7 +33,7 @@ def chat_deadline() -> float:
     return asyncio.get_running_loop().time() + min(30.0, config.LLM_TOTAL_BUDGET_SECONDS)
 
 
-def report_failure(operation: str, exc: Exception) -> str:
+def report_failure(operation: str, exc: Exception, *, provider: Provider | None = None) -> str:
     """Only log controlled values. Exception messages can contain credentials or input."""
     if isinstance(exc, httpx.HTTPStatusError):
         reason = f"http_{exc.response.status_code}"
@@ -43,7 +45,7 @@ def report_failure(operation: str, exc: Exception) -> str:
         reason = "invalid_response"
     logger.warning(
         "LLM failure operation=%s provider=%s reason=%s error=%s",
-        operation, configured_provider() or "none", reason, type(exc).__name__,
+        operation, provider or configured_provider() or "none", reason, type(exc).__name__,
     )
     return reason
 
@@ -102,6 +104,38 @@ def configured_provider() -> Provider | None:
     if config.LLM_PROVIDER == "openrouter" and config.OPENROUTER_API_KEY.strip():
         return "openrouter"
     return None
+
+
+@dataclass
+class ChatRoute:
+    """A provider choice scoped to one turn, never shared between customers."""
+
+    provider: Provider | None
+    deadline: float
+
+    async def run(self, send: Callable[[Provider | None], Awaitable[T]]) -> T:
+        if not (
+            self.provider == "ollama" and config.OLLAMA_GEMINI_FALLBACK
+            and config.GEMINI_API_KEY.strip() and config.GEMINI_MODEL.strip()
+        ):
+            return await send(self.provider)
+
+        # Leave time for Gemini within the existing turn and request budgets.
+        remaining = self.deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError
+        try:
+            async with asyncio.timeout(min(remaining, config.LLM_REQUEST_TIMEOUT_SECONDS) / 2):
+                return await send("ollama")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {408, 429, 503, 504}:
+                raise
+            reason = f"http_{exc.response.status_code}"
+        except (TimeoutError, httpx.TimeoutException):
+            reason = "timeout"
+        logger.warning("Chat switching from Ollama to Gemini reason=%s", reason)
+        self.provider = "gemini"
+        return await send("gemini")
 
 
 def _request(provider: Provider, system: str, user: str, temperature: float, max_tokens: int):
@@ -189,15 +223,16 @@ async def generate(
     system: str,
     user: str,
     *,
-    temperature: float = 0.3,
+    temperature: float = 0.1,
     max_tokens: int | None = None,
     http_client: httpx.AsyncClient | None = None,
+    provider: Provider | None = None,
 ) -> str | None:
     """Return the model text, ``None`` when no provider is configured.
 
     Raises on transport/HTTP/shape errors; callers decide how to degrade.
     """
-    provider = configured_provider()
+    provider = provider or configured_provider()
     if provider is None:
         return None
     url, headers, payload = _request(
@@ -225,12 +260,13 @@ async def generate_json(
     max_tokens: int | None = None,
     image_base64: str | None = None,
     http_client: httpx.AsyncClient | None = None,
+    provider: Provider | None = None,
 ) -> dict | None:
     """Structured output: a JSON object, ``None`` when no provider is configured.
 
     The caller validates the content against the user's message.
     """
-    provider = configured_provider()
+    provider = provider or configured_provider()
     if provider is None or (image_base64 is not None and provider not in {"ollama", "gemini"}):
         return None
     url, headers, payload = _request(
@@ -278,9 +314,10 @@ async def stream_text(
     system: str,
     user: str,
     *,
-    temperature: float = 0.3,
+    temperature: float = 0.1,
     max_tokens: int | None = None,
     http_client: httpx.AsyncClient | None = None,
+    route: ChatRoute | None = None,
 ):
     """Yield provider text for the chat pipeline's sentence checks."""
     provider = configured_provider()
@@ -289,7 +326,11 @@ async def stream_text(
     if provider == "ollama":
         # Read the complete answer so a late provider error can use the template
         # before any model text has been sent to the user.
-        text = await generate(system, user, temperature=temperature, max_tokens=max_tokens, http_client=http_client)
+        route = route or ChatRoute(provider, chat_deadline())
+        text = await route.run(lambda selected: generate(
+            system, user, temperature=temperature, max_tokens=max_tokens,
+            http_client=http_client, provider=selected,
+        ))
         if text:
             yield text
         return

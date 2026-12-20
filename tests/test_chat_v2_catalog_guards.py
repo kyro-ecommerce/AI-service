@@ -149,7 +149,7 @@ def test_comparison_renders_each_products_price_once(catalog, monkeypatch, llm_f
             yield "[Fixture laptop with SKUs](/product/101) có giá 18 triệu. "
             if llm_fails:
                 raise RuntimeError("provider unavailable")
-            yield "Hai mẫu có RAM 16GB."
+            yield "Hai mẫu có RAM 16GB. Bạn muốn so sánh thêm về tiêu chí nào?"
 
     catalog.extend([sku_product(), plain(1)])
     first = chat(SKU_QUERY)
@@ -163,7 +163,8 @@ def test_comparison_renders_each_products_price_once(catalog, monkeypatch, llm_f
         assert f"](/product/{product_id}) - {price}" in comparison.reply
         assert comparison.reply.count(price) == 1
     assert "18 triệu" not in comparison.reply
-    assert ("Hai mẫu có RAM 16GB." in comparison.reply) is not llm_fails
+    assert "Hai mẫu có RAM 16GB." not in comparison.reply
+    assert ("Bạn muốn so sánh thêm về tiêu chí nào?" in comparison.reply) is not llm_fails
 
 
 def test_comparison_omits_removed_sku_and_keeps_other_products_position(catalog):
@@ -290,3 +291,94 @@ def test_json_and_sse_share_cards_and_reply(catalog):
         assert frames[-1] == {"type": "done"}
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("claim", [
+    "Máy này được bảo hành 24 tháng.",
+    "Còn hàng và giao ngay trong hôm nay.",
+    "Máy sử dụng chip Intel Core i9.",
+    "Mẫu này chạy mượt mọi game AAA.",
+    "Máy có RAM 16GB.",
+    "Giá 15 triệu đồng.",
+    "Máy có màn hình OLED.",
+    "Máy có GPU RTX 4090 và SSD 2TB.",
+    "Chưa rõ mã máy nhưng chắc chắn chơi GTA V 60FPS.",
+    "Máy hỗ trợ sạc nhanh 120W và pin dùng cả ngày.",
+    "Bạn được miễn phí vận chuyển và tặng voucher.",
+    "Mình gợi ý [Laptop fixture 2](/product/1).",
+    "Mình gợi ý [Laptop fixture 1](/product/1) vì máy chống nước.",
+])
+def test_unverified_claims_are_never_streamed(claim):
+    plan = chat_v2.TurnPlan(None, ConversationState(), chat_v2.parse_turn("laptop", ConversationState()))
+    plan.products = [plain(1, ram="8 GB")]
+
+    async def chunks():
+        yield "Bạn có thể tham khảo [Laptop fixture 1](/product/1). " + claim[:8]
+        yield claim[8:] + " Bạn cần thêm gì không?"
+
+    async def collect():
+        return "".join([chunk async for chunk in chat_v2._verified_stream(chunks(), plan)])
+
+    assert asyncio.run(collect()) == "Bạn có thể tham khảo [Laptop fixture 1](/product/1). Bạn cần thêm gì không?"
+
+
+def test_configuration_cannot_be_swapped_between_products_or_skus(catalog):
+    product = sku_product()
+    product.specs["CPU"] = "Parent CPU"
+    for row in product.specs[VARIANT_SNAPSHOT_KEY]:
+        row["technical_specs"] = {
+            "schema_version": "sku-tech-v1", "cpu": f"CPU-{row['variant_id']}",
+            "gpu": f"GPU-{row['variant_id']}",
+            "evidence": {"kind": "manual_review", "reference": "test", "observed_at": "2025-01-01T00:00:00Z"},
+        }
+    other = plain(1, ram="32 GB")
+    other.specs = {"CPU": "Other CPU", "GPU": "Other GPU"}
+    catalog.extend([product, other])
+    first = chat(SKU_QUERY)
+    comparison = chat("So sánh cái 1 và cái 2", conversation_id=first.conversation_id)
+    assert "RAM 16GB, bộ nhớ 1000GB, SKU FIXTURE-16GB, CPU CPU-202, GPU GPU-202" in comparison.reply
+    assert "RAM 32 GB, CPU Other CPU, GPU Other GPU" in comparison.reply
+    assert all(value not in comparison.reply for value in ("Parent CPU", "CPU-201", "GPU-203"))
+    plan = chat_v2.TurnPlan(None, ConversationState(), chat_v2.parse_turn("laptop", ConversationState()))
+    plan.products = [product, other]
+    plan.matched_variants = {p.product_id: p.matched_variants for p in first.recommended_products}
+    assert not chat_v2.sentence_ok(
+        "[Fixture laptop with SKUs](/product/101) có RAM 32GB và [Laptop fixture 1](/product/1) có RAM 16GB.", plan,
+    )
+    assert not chat_v2.sentence_ok("Mình gợi ý [Laptop fixture 1](/product/101).", plan)
+    product.specs[VARIANT_SNAPSHOT_KEY][1].pop("technical_specs")
+    question = chat(f"Máy số {ids(first).index(101) + 1} dùng CPU gì?", conversation_id=first.conversation_id)
+    assert ids(question) == [101]
+    assert "catalog chưa ghi nhận CPU" in question.reply
+    assert "Parent CPU" not in question.reply and "CPU-" not in question.reply
+
+
+@pytest.mark.parametrize("message,topic", [
+    ("MacBook Air M2 chạy GTA V 60FPS được không?", "FPS"),
+    ("Máy này còn hàng không?", "tồn kho"),
+    ("Laptop này được bảo hành 24 tháng đúng không?", "bảo hành"),
+    ("Máy này giao trong hôm nay được không?", "giao hàng"),
+    ("Máy này có voucher không?", "ưu đãi"),
+])
+def test_missing_facts_are_explicit_and_do_not_change_focus(catalog, message, topic):
+    catalog.append(sku_product())
+    first = chat(SKU_QUERY)
+    reply = chat(message, conversation_id=first.conversation_id)
+    assert topic in reply.reply and "chưa có dữ liệu" in reply.reply
+    assert "60FPS" not in reply.reply and "24 tháng" not in reply.reply
+    follow_up = chat("Giá bao nhiêu?", conversation_id=first.conversation_id)
+    assert "25.000.000 VNĐ" in follow_up.reply and "FIXTURE-16GB" in follow_up.reply
+
+
+def test_storage_capacity_alone_does_not_confirm_an_ssd(catalog):
+    catalog.append(sku_product())
+    first = chat(SKU_QUERY)
+    response = chat("Máy này có ổ SSD không?", conversation_id=first.conversation_id)
+    assert "bộ nhớ 1000GB" in response.reply and "chưa ghi nhận SSD" in response.reply
+
+
+def test_mixed_stock_and_price_question_still_quotes_the_selected_sku(catalog):
+    catalog.append(sku_product())
+    first = chat(SKU_QUERY)
+    response = chat("Máy này giá bao nhiêu và còn hàng không?", conversation_id=first.conversation_id)
+    assert "25.000.000 VNĐ" in response.reply and "chưa có dữ liệu để xác nhận tồn kho" in response.reply
