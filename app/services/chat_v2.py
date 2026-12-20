@@ -48,9 +48,10 @@ ASK_CATEGORY = "Bạn đang tìm loại sản phẩm nào, chẳng hạn như la
 OFF_TOPIC = "Mình chỉ hỗ trợ tư vấn mua sắm tại Kyro Store. " + ASK_CATEGORY
 SYSTEM_PROMPT = (
     "Bạn là trợ lý tư vấn mua sắm của Kyro Store. Trả lời bằng tiếng Việt, tối đa hai câu.\n"
-    "- Mở đầu bằng một câu gợi ý ngắn, dùng 'Mình gợi ý', 'Bạn có thể tham khảo' hoặc 'Bạn thử xem' "
-    "kèm [Tên sản phẩm](/product/ID). "
-    "Sao chép nguyên văn liên kết từ danh sách. Có thể nối hai liên kết bằng 'hoặc'.\n"
+    "- Câu đầu chỉ gồm lời dẫn, liên kết và dấu chấm. Ví dụ: 'Mình gợi ý [Tên sản phẩm](/product/ID).' "
+    "hoặc 'Bạn thử xem [Tên A](/product/ID) hoặc [Tên B](/product/ID).' "
+    "Chỉ nêu một hoặc hai mẫu, sao chép nguyên văn liên kết. Kết thúc ngay sau liên kết, "
+    "không thêm lý do, nhận xét hay nhắc lại điều kiện của khách.\n"
     "- Trả lời yêu cầu trước. Chỉ hỏi thêm nếu giúp thu hẹp lựa chọn. Khi có câu hỏi được phép, "
     "chọn tối đa một câu nguyên văn đúng ngữ cảnh. Không hỏi lại ý đã hỏi hoặc khách đã nói rõ.\n"
     "- Backend tự hiển thị dữ kiện theo từng sản phẩm và cấu hình. Không tự viết thông số, "
@@ -166,10 +167,30 @@ def _recommendation_specs(plan: TurnPlan) -> str:
     return "\n".join(["Thông số theo catalog", *rows]) if rows else ""
 
 
+def _category_label(state: ConversationState) -> str:
+    return "sạc dự phòng" if state.accessory_type == "power_bank" else _DEVICE_NAMES.get(state.category or "", "")
+
+
+def _recommendation_intro(plan: TurnPlan) -> str:
+    """Describe the actual search, without attributing unverified features to items."""
+    state = plan.state
+    label = _category_label(state) or "sản phẩm"
+    count = len(plan.products)
+    if state.brands_exclude:
+        return f"Sau khi loại các hãng bạn không chọn, mình tìm được {count} mẫu {label} sau:"
+    if state.budget_target:
+        return f"Với ngân sách dự kiến khoảng {_fmt_money(state.budget_target)}, bạn có thể xem {count} mẫu {label} sau:"
+    if state.budget_max:
+        return f"Mình tìm được {count} mẫu {label} trong mức tối đa {_fmt_money(state.budget_max)}:"
+    if count == 1:
+        return f"Bạn thử xem mẫu {label} này nhé:"
+    return f"Bạn có thể tham khảo {count} mẫu {label} dưới đây:"
+
+
 def _plan_follow_up(plan: TurnPlan) -> None:
     """Allow one missing criterion only when it can narrow a recommendation."""
     state = plan.state
-    label = "sạc dự phòng" if state.accessory_type == "power_bank" else _DEVICE_NAMES.get(state.category or "")
+    label = _category_label(state)
     if (not label or plan.interpretation.intent != "recommend" or len(plan.products) < 2
             or plan.suffix or plan.interpretation.wants_alternatives):
         return
@@ -341,7 +362,7 @@ def _search(plan: TurnPlan, catalog: list[Product], message: str, user_id: int, 
         )
     else:
         plan.llm_task = "Giới thiệu các sản phẩm phù hợp với điều kiện của khách."
-        plan.fallback = _list_answer(plan, "Các lựa chọn đáp ứng điều kiện của bạn:")
+        plan.fallback = _list_answer(plan, _recommendation_intro(plan))
 
 
 def _from_recommendation(plan: TurnPlan, response, catalog: dict[int, Product], k: int) -> None:
@@ -844,6 +865,8 @@ async def answer_chunks(
             report_failure("answer", exc, provider=plan.route.provider if plan.route else None)
     if not produced:
         yield plan.fallback
+        if plan.follow_ups:
+            yield "\n\n" + plan.follow_ups[0]
     elif plan.catalog_summary:
         yield "\n\n" + plan.catalog_summary
     if plan.suffix:

@@ -155,7 +155,7 @@ def test_gemini_primary_never_calls_ollama_on_failure(monkeypatch, connect_ollam
     response = TestClient(app).post(path, json={"message": QUESTION})
     data = response.json() if path == CHAT else stream_events(response)
     assert hosts == ["generativelanguage.googleapis.com"] * 2
-    assert "Các lựa chọn đáp ứng" in data["reply"] and "15.000.000 VNĐ" in data["reply"]
+    assert "1 mẫu laptop" in data["reply"] and "15.000.000 VNĐ" in data["reply"]
 
 
 @pytest.mark.parametrize("failure", [
@@ -224,7 +224,7 @@ def test_local_chat_fails_over_for_this_turn_only(monkeypatch, connect_ollama, p
     assert response.status_code == 200
     if failure == "both_fail":
         assert calls == ["ollama", "gemini"]
-        assert "Các lựa chọn đáp ứng" in data["reply"] and MODEL_REPLY not in data["reply"]
+        assert "1 mẫu laptop" in data["reply"] and MODEL_REPLY not in data["reply"]
     else:
         assert MODEL_REPLY in data["reply"]
         assert calls == ["ollama", "ollama" if failure == "answer_timeout" else "gemini", "gemini"]

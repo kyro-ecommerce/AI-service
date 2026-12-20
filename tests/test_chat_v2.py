@@ -204,7 +204,7 @@ def test_follow_up_is_scoped_to_topic_and_only_remembers_delivered_questions(mon
         async def stream_text(system, user, **kwargs):
             prompts.append(system)
             if len(prompts) == 1:
-                yield question  # on its own, cannot replace the actual answer
+                yield "Mình gợi ý [Laptop Dell Inspiron 16GB](/product/1)."
                 return
             yield "Mình gợi ý [Laptop Dell Inspiron 16GB](/product/1). "
             yield "Bạn muốn tìm laptop có RAM 64GB giá 5 triệu? Bạn ưu tiên điều gì khi chọn máy? "
@@ -223,6 +223,16 @@ def test_follow_up_is_scoped_to_topic_and_only_remembers_delivered_questions(mon
     turn("đổi sang chuột", first.conversation_id)
     assert question not in prompts[-1]
     assert question in turn("đổi sang laptop", first.conversation_id).reply
+
+
+def test_catalog_fallback_asks_once_and_respects_the_new_budget():
+    first = turn("Laptop chơi game")
+    assert "4 mẫu laptop" in first.reply
+    assert first.reply.count("?") == 1 and "chi khoảng bao nhiêu cho laptop?" in first.reply
+    second = turn("Laptop Dell", first.conversation_id)
+    assert "?" not in second.reply
+    third = turn("Dưới 20 triệu", first.conversation_id)
+    assert "tối đa 20.000.000 VNĐ" in third.reply and "?" not in third.reply
 
 
 @pytest.mark.parametrize("state, expected", [
