@@ -164,7 +164,7 @@ def test_comparison_renders_each_products_price_once(catalog, monkeypatch, llm_f
         assert comparison.reply.count(price) == 1
     assert "18 triệu" not in comparison.reply
     assert "Hai mẫu có RAM 16GB." not in comparison.reply
-    assert ("Bạn muốn so sánh thêm về tiêu chí nào?" in comparison.reply) is not llm_fails
+    assert "Bạn muốn so sánh thêm về tiêu chí nào?" not in comparison.reply
 
 
 def test_comparison_omits_removed_sku_and_keeps_other_products_position(catalog):
@@ -319,7 +319,7 @@ def test_unverified_claims_are_never_streamed(claim):
     async def collect():
         return "".join([chunk async for chunk in chat_v2._verified_stream(chunks(), plan)])
 
-    assert asyncio.run(collect()) == "Bạn có thể tham khảo [Laptop fixture 1](/product/1). Bạn cần thêm gì không?"
+    assert asyncio.run(collect()) == "Bạn có thể tham khảo [Laptop fixture 1](/product/1)."
 
 
 def test_configuration_cannot_be_swapped_between_products_or_skus(catalog):

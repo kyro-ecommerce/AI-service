@@ -160,7 +160,7 @@ def _plan(products):
 def test_sentences_with_unknown_links_or_prices_are_dropped():
     plan = _plan(CATALOG[:2])
     assert chat_v2.sentence_ok("Mình gợi ý [Laptop Dell Inspiron 16GB](/product/1).", plan)
-    assert chat_v2.sentence_ok("Bạn ưu tiên điều gì khi chọn máy?", plan)
+    assert not chat_v2.sentence_ok("Bạn ưu tiên điều gì khi chọn máy?", plan)
     assert not chat_v2.sentence_ok("[Dell](/product/1) có RAM 16GB.", plan)
     assert not chat_v2.sentence_ok("[Dell](/product/1) giá 18.000.000 VNĐ.", plan)
     assert not chat_v2.sentence_ok("Máy này khoảng 18 triệu.", plan)
@@ -186,8 +186,64 @@ def test_verified_stream_keeps_good_sentences_and_drops_invented_ones():
         return "".join([c async for c in chat_v2._verified_stream(chunks(), plan)])
 
     text = asyncio.run(collect())
-    assert text == "Bạn cần thêm gì không?"
+    assert text == ""
     assert "[Laptop Dell Inspiron 16GB](/product/1) · RAM 16 GB" in chat_v2._recommendation_specs(plan)
+
+
+def test_follow_up_is_scoped_to_topic_and_only_remembers_delivered_questions(monkeypatch):
+    prompts = []
+    question = "Bạn dự định chi khoảng bao nhiêu cho laptop?"
+    other = "Bạn muốn tìm laptop trong tầm giá nào?"
+
+    class StreamingLLM:
+        @staticmethod
+        def configured_provider():
+            return "gemini"
+
+        @staticmethod
+        async def stream_text(system, user, **kwargs):
+            prompts.append(system)
+            if len(prompts) == 1:
+                yield question  # on its own, cannot replace the actual answer
+                return
+            yield "Mình gợi ý [Laptop Dell Inspiron 16GB](/product/1). "
+            yield "Bạn muốn tìm laptop có RAM 64GB giá 5 triệu? Bạn ưu tiên điều gì khi chọn máy? "
+            yield question[:12]
+            yield question[12:] + " " + other
+
+    monkeypatch.setattr(chat_v2, "llm_client", StreamingLLM)
+    first = turn("laptop")
+    assert "?" not in first.reply and "/product/" in first.reply
+    second = turn("laptop", first.conversation_id)
+    assert second.reply.count("?") == 1 and question in second.reply
+    assert "64GB" not in second.reply
+    third = turn("laptop Dell", first.conversation_id)
+    assert "?" not in third.reply and "Đã hỏi trong chủ đề này: " + question in prompts[-1]
+    assert other not in prompts[-1]
+    turn("đổi sang chuột", first.conversation_id)
+    assert question not in prompts[-1]
+    assert question in turn("đổi sang laptop", first.conversation_id).reply
+
+
+@pytest.mark.parametrize("state, expected", [
+    (ConversationState(category="accessory", accessory_type="power_bank"), "sạc dự phòng"),
+    (ConversationState(category="headphone"), "tai nghe"),
+    (ConversationState(category="mouse"), "chuột"),
+    (ConversationState(category="laptop", budget_max=25_000_000), "dùng laptop"),
+    (ConversationState(category="laptop", budget_max=25_000_000, usage="lập trình"), None),
+    (ConversationState(category="phone", budget_target=20_000_000, brands_exclude=["Xiaomi"]), None),
+])
+def test_follow_up_only_asks_for_a_missing_criterion(state, expected):
+    plan = _plan(CATALOG[:3])
+    plan.state = state
+    chat_v2._plan_follow_up(plan)
+    if expected:
+        assert plan.follow_ups and all(expected in q for q in plan.follow_ups)
+        assert all(chat_v2.sentence_ok(q, plan) for q in plan.follow_ups)
+    else:
+        assert not plan.follow_ups
+    assert not chat_v2.sentence_ok("Bạn ưu tiên điều gì khi chọn máy?", plan)
+    assert not chat_v2.sentence_ok("Bạn muốn mua máy có bảo hành 5 năm?", plan)
 
 
 @pytest.mark.parametrize("path", ["/chat", "/chat/stream"])

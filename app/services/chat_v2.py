@@ -19,7 +19,7 @@ import re
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import AsyncIterator
+from typing import AsyncIterator, Literal
 
 import httpx
 
@@ -44,17 +44,15 @@ from app.services import chat_common
 
 logger = logging.getLogger("ai-service.chat-v2")
 
-ASK_CATEGORY = (
-    "Bạn đang tìm loại sản phẩm nào (laptop, điện thoại, tai nghe, màn hình...) "
-    "và ngân sách khoảng bao nhiêu?"
-)
+ASK_CATEGORY = "Bạn đang tìm loại sản phẩm nào, chẳng hạn như laptop, điện thoại hay tai nghe?"
 OFF_TOPIC = "Mình chỉ hỗ trợ tư vấn mua sắm tại Kyro Store. " + ASK_CATEGORY
 SYSTEM_PROMPT = (
     "Bạn là trợ lý tư vấn mua sắm của Kyro Store. Trả lời bằng tiếng Việt, tối đa hai câu.\n"
-    "- Gợi ý ngắn gọn theo dạng 'Bạn có thể tham khảo [Tên sản phẩm](/product/ID).' "
+    "- Mở đầu bằng một câu gợi ý ngắn, dùng 'Mình gợi ý', 'Bạn có thể tham khảo' hoặc 'Bạn thử xem' "
+    "kèm [Tên sản phẩm](/product/ID). "
     "Sao chép nguyên văn liên kết từ danh sách. Có thể nối hai liên kết bằng 'hoặc'.\n"
-    "- Hỏi thêm về ưu tiên của khách nếu cần, ví dụ 'Bạn ưu tiên điều gì khi chọn máy?' "
-    "hoặc 'Bạn muốn so sánh thêm về tiêu chí nào?'\n"
+    "- Trả lời yêu cầu trước. Chỉ hỏi thêm nếu giúp thu hẹp lựa chọn. Khi có câu hỏi được phép, "
+    "chọn tối đa một câu nguyên văn đúng ngữ cảnh. Không hỏi lại ý đã hỏi hoặc khách đã nói rõ.\n"
     "- Backend tự hiển thị dữ kiện theo từng sản phẩm và cấu hình. Không tự viết thông số, "
     "giá, hiệu năng, khả năng tương thích, ưu đãi, tồn kho, giao hàng hoặc chính sách. "
     "Không suy đoán từ tên máy hoặc từ yêu cầu của khách.\n"
@@ -77,6 +75,8 @@ class TurnPlan:
     model_version: str | None = None
     source: str = "database"
     llm_task: str = ""              # instruction for this intent
+    follow_up_slot: Literal["budget", "usage"] | None = None
+    follow_ups: tuple[str, ...] = ()
     positions: list[int] = field(default_factory=list)  # positions in the previous list (compare/question)
     deadline: float | None = None
     route: ChatRoute | None = None
@@ -166,6 +166,31 @@ def _recommendation_specs(plan: TurnPlan) -> str:
     return "\n".join(["Thông số theo catalog", *rows]) if rows else ""
 
 
+def _plan_follow_up(plan: TurnPlan) -> None:
+    """Allow one missing criterion only when it can narrow a recommendation."""
+    state = plan.state
+    label = "sạc dự phòng" if state.accessory_type == "power_bank" else _DEVICE_NAMES.get(state.category or "")
+    if (not label or plan.interpretation.intent != "recommend" or len(plan.products) < 2
+            or plan.suffix or plan.interpretation.wants_alternatives):
+        return
+    if not (state.budget_min or state.budget_ceiling):
+        prices = {_price(p) for p in plan.products if _price(p) > 0}
+        if len(prices) > 1 and "budget" not in state.asked_follow_ups:
+            plan.follow_up_slot = "budget"
+            plan.follow_ups = (
+                f"Bạn dự định chi khoảng bao nhiêu cho {label}?",
+                f"Bạn muốn tìm {label} trong tầm giá nào?",
+            )
+    elif (len(plan.products) >= 3 and state.category != "accessory" and not state.asked_follow_ups
+          and not (state.usage or state.soft_preferences or state.ram_min or state.storage_min
+                   or state.brands_include or state.brands_preferred or state.brands_exclude)):
+        plan.follow_up_slot = "usage"
+        plan.follow_ups = (
+            f"Bạn dùng {label} chủ yếu để làm gì?",
+            f"Bạn định dùng {label} cho nhu cầu nào?",
+        )
+
+
 def _facts(plan: TurnPlan) -> str:
     lines = []
     if plan.positions:
@@ -188,6 +213,12 @@ def _facts(plan: TurnPlan) -> str:
         f"Danh sách có đúng {len(plan.products)} sản phẩm; nếu nêu số lượng thì phải là "
         f"{len(plan.products)}."
     )
+    if plan.state.asked_follow_ups:
+        lines.append("Đã hỏi trong chủ đề này: " + " ".join(plan.state.asked_follow_ups.values()))
+    if plan.follow_ups:
+        lines.append("Câu hỏi được phép (chọn tối đa một): " + " | ".join(plan.follow_ups))
+    else:
+        lines.append("Không hỏi thêm ở lượt này.")
     return f"Điều kiện hiện tại: {conditions}\n" + "\n".join(lines)
 
 
@@ -470,7 +501,7 @@ def _compare_or_question(plan: TurnPlan, catalog: dict[int, Product], message: s
         if len(plan.products) > 1:
             plan.catalog_summary = _comparison_answer(plan, message)
             plan.fallback = plan.catalog_summary
-            plan.llm_task = "Hỏi khách muốn ưu tiên tiêu chí nào khi so sánh."
+            plan.llm_task = "Mời khách đối chiếu các mẫu trong bảng so sánh bên dưới."
         else:
             plan.fallback = _list_answer(plan, "Cần ít nhất hai mẫu để so sánh. Đây là mẫu hiện có:")
     elif price_question:
@@ -498,15 +529,8 @@ _COUNT_WORDS = {"một": 1, "hai": 2, "ba": 3, "bốn": 4, "năm": 5, "sáu": 6}
 # including the parts after a disclaimer. Facts are rendered by the backend.
 _SUGGESTION = re.compile(
     r"(?:mình (?:gợi ý|đề xuất)(?: bạn(?: tham khảo| cân nhắc)?)?|"
-    r"bạn (?:có thể|nên) (?:tham khảo|xem thêm|cân nhắc|đối chiếu)|hãy tham khảo|thử xem)"
+    r"bạn (?:có thể|nên) (?:tham khảo|xem thêm|cân nhắc|đối chiếu)|hãy tham khảo|(?:bạn )?thử xem)"
     r"[: ]+@(?:(?:, | và | hoặc | hay )@)*(?: nhé)?[.!]?", re.I,
-)
-_FOLLOW_UP = re.compile(
-    r"bạn (?:cần thêm gì không|(?:có )?muốn (?:mình )?(?:tư vấn|so sánh|xem|tìm hiểu)"
-    r"(?: thêm)?(?: về)? (?:gì|không|mẫu nào|sản phẩm nào|tiêu chí nào|thông tin gì|chi tiết hơn không)|"
-    r"(?:đang )?(?:ưu tiên|quan tâm(?: đến)?) (?:điều gì|tiêu chí nào|yếu tố nào|điểm nào)"
-    r"(?: nhất| hơn)?(?: khi chọn (?:máy|sản phẩm|laptop|điện thoại))?|"
-    r"(?:dự định |muốn )?(?:dùng|sử dụng) (?:máy|sản phẩm) (?:chủ yếu )?(?:để làm gì|cho nhu cầu gì))\?", re.I,
 )
 _INTRO = re.compile(
     r"(?:mình gợi ý|có|dưới đây là) ([1-6]|một|hai|ba|bốn|năm|sáu) (?:lựa chọn|mẫu|sản phẩm)"
@@ -517,8 +541,8 @@ _INTRO = re.compile(
 def sentence_ok(sentence: str, plan: TurnPlan) -> bool:
     """Require an exact catalog name/ID pair for every product mention."""
     sentence = sentence.strip()
-    if _FOLLOW_UP.fullmatch(sentence):
-        return True
+    if sentence.endswith("?"):
+        return sentence in plan.follow_ups
     if intro := _INTRO.fullmatch(sentence):
         count = intro[1].lower()
         return (int(count) if count.isdigit() else _COUNT_WORDS[count]) == len(plan.products)
@@ -535,18 +559,31 @@ def sentence_ok(sentence: str, plan: TurnPlan) -> bool:
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
 
 
-async def _verified_stream(chunks: AsyncIterator[str], plan: TurnPlan) -> AsyncIterator[str]:
-    """Re-chunk LLM output into sentences and drop any sentence that fails checks."""
+async def _sentences(chunks: AsyncIterator[str]) -> AsyncIterator[str]:
     buffer = ""
     async for chunk in chunks:
         buffer += chunk
         parts = _SENTENCE_END.split(buffer)
         for sentence in parts[:-1]:
-            if sentence.strip() and sentence_ok(sentence, plan):
-                yield sentence.strip() + " "
+            yield sentence.strip()
         buffer = parts[-1]
-    if buffer.strip() and sentence_ok(buffer, plan):
+    if buffer.strip():
         yield buffer.strip()
+
+
+async def _verified_stream(chunks: AsyncIterator[str], plan: TurnPlan) -> AsyncIterator[str]:
+    """Only send a follow-up after a verified introduction, at most once."""
+    introduced = False
+    async for sentence in _sentences(chunks):
+        if not sentence or not sentence_ok(sentence, plan):
+            continue
+        if sentence in plan.follow_ups:
+            if introduced:
+                yield " " + sentence
+                return
+        elif not introduced:
+            introduced = True
+            yield sentence
 
 
 _DEVICE_NAMES = {
@@ -742,6 +779,7 @@ async def prepare_turn(
         })
     plan.state = plan.state.model_copy(update={"turns": plan.state.turns + 1})
     if plan.products and plan.llm_task:
+        _plan_follow_up(plan)
         plan.facts = _facts(plan)
         if not plan.catalog_summary:
             plan.catalog_summary = _recommendation_specs(plan)
@@ -814,6 +852,12 @@ async def answer_chunks(
 
 async def finish_turn(plan: TurnPlan, message: str, reply: str, *, user_id: int, session_id: str | None) -> None:
     from app.repositories.user_interaction_repository import record_user_interaction_in_new_session
+
+    if plan.follow_up_slot:
+        for question in plan.follow_ups:
+            if question in reply:
+                plan.state.asked_follow_ups[plan.follow_up_slot] = question
+                break
 
     await asyncio.gather(
         asyncio.to_thread(

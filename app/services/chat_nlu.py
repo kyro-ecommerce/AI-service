@@ -446,7 +446,7 @@ async def interpret_turn(
     recent = history[-min(messages_in_topic, 4):] if messages_in_topic else []
     payload = {
         "state": state.model_dump(exclude={
-            "last_recommendation_id", "last_shown_variant_ids", "turns", "topic_started_at",
+            "last_recommendation_id", "last_shown_variant_ids", "turns", "topic_started_at", "asked_follow_ups",
         }),
         "products_shown": len(state.last_shown_ids),
         "recent_turns": [{"role": r, "text": redact_pii(t)[:300]} for r, t in recent],

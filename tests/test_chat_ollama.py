@@ -16,7 +16,7 @@ from app.services import chat_image, chat_nlu, chat_v2, llm_client
 
 CHAT = "/api/v1/ai/chat"
 QUESTION = "Tìm laptop dưới 20 triệu, RAM từ 16GB để học lập trình"
-MODEL_REPLY = "Bạn ưu tiên điều gì khi chọn máy?"
+MODEL_REPLY = "Bạn thử xem [Laptop Test 16GB](/product/1)."
 
 
 def ollama_reply(text):
@@ -104,7 +104,7 @@ def test_only_verified_prose_survives_each_provider(monkeypatch, connect_ollama,
     monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", True)
     temperatures = []
     unsafe = "Máy này bảo hành 24 tháng. Máy sử dụng chip Intel Core i9. "
-    answer = unsafe + MODEL_REPLY + " Có sẵn hàng và giao ngay."
+    answer = unsafe + MODEL_REPLY + " Bạn ưu tiên điều gì khi chọn máy? Có sẵn hàng và giao ngay."
 
     def respond(request):
         payload = json.loads(request.content)

@@ -68,6 +68,8 @@ class ConversationState(BaseModel):
     focused_product_id: int | None = Field(default=None, gt=0)
     last_recommendation_id: str | None = None
     awaiting_device_code: bool = False
+    # Only approved questions actually shown in this product topic.
+    asked_follow_ups: dict[Literal["budget", "usage"], str] = Field(default_factory=dict)
     turns: int = 0
     topic_started_at: int = Field(default=0, ge=0)
 
@@ -220,12 +222,13 @@ def apply_update(state: ConversationState, update: StateUpdate) -> ConversationS
         elif slot == "brands":
             data["brands_include"], data["brands_preferred"], data["brands_exclude"] = [], [], []
         elif slot == "category":
-            data.update(category=None, accessory_type=None)
+            data.update(category=None, accessory_type=None, asked_follow_ups={})
         else:
             data[slot] = [] if slot == "soft_preferences" else None
     if update.category and update.category != state.category:
         # A new product type invalidates type-specific constraints.
-        data.update(ram_min=None, storage_min=None, soft_preferences=[], usage=None, brands_preferred=[])
+        data.update(ram_min=None, storage_min=None, soft_preferences=[], usage=None, brands_preferred=[],
+                    asked_follow_ups={})
         data["category"] = update.category
     if update.category:
         data["accessory_type"] = update.accessory_type
