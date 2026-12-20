@@ -9,13 +9,13 @@ from app.core.rate_limit import enforce_chat_rate_limit
 from app.core.privacy import redact_pii
 from app.schemas.chat import ChatFeedbackRequest, ChatFeedbackResponse, ChatRequest, ChatResponse
 from app.repositories.user_interaction_repository import record_chat_feedback
-from app.services.chat_image import prepare_image
+from app.services.chat_image import PreparedImage, prepare_image
 from app.services.chat_v2 import process_turn, stream_turn
 
 router = APIRouter()
 
 
-async def _chat_image(image_base64: str | None) -> str | None:
+async def _chat_image(image_base64: str | None) -> PreparedImage | None:
     if image_base64 is None:
         return None
     try:

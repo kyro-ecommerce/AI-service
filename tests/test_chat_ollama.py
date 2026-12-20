@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import json
+from io import BytesIO
 from unittest.mock import AsyncMock
 
 import httpx
@@ -230,6 +232,61 @@ def test_local_chat_fails_over_for_this_turn_only(monkeypatch, connect_ollama, p
     calls.clear()
     client.post(path, json={"message": QUESTION})
     assert calls == ["ollama", "ollama"]
+
+
+@pytest.mark.parametrize("path", [CHAT, CHAT + "/stream"])
+@pytest.mark.parametrize("size,expected", [
+    ((1280, 719), (1280, 719)),
+    ((2000, 1500), (1280, 960)),
+    ((1200, 1800), (853, 1280)),
+    ((480, 320), (480, 320)),
+])
+def test_gemini_photo_keeps_aspect_and_does_not_retry_empty_brand(
+    monkeypatch, connect_ollama, path, size, expected,
+):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "gemini")
+    sent = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        encoded = payload["contents"][0]["parts"][1]["inlineData"]["data"]
+        with Image.open(BytesIO(base64.b64decode(encoded))) as photo:
+            sent.append((request.url.host, photo.size))
+        text = json.dumps({"device": "laptop", "logo": "", "text": "", "os": ""})
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    mock = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(app.state, "http_client", mock, raising=False)
+    photo = chat_image.encode_jpeg(Image.new("RGB", size, "gray"))
+    response = TestClient(app).post(path, json={"message": "Máy gì?", "image_base64": photo})
+    assert response.status_code == 200
+    assert sent == [("generativelanguage.googleapis.com", expected)]
+    data = response.json() if path == CHAT else stream_events(response)
+    assert "chưa nhận ra hãng" in data["reply"]
+
+
+@pytest.mark.asyncio
+async def test_image_failover_uses_original_resolution_for_gemini(monkeypatch, connect_ollama):
+    monkeypatch.setattr(config, "OLLAMA_GEMINI_FALLBACK", True)
+    photo = chat_image.prepare_image(chat_image.encode_jpeg(Image.new("RGB", (1280, 719), "gray")))
+    sent = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        ollama = request.url.host == "ollama.test"
+        encoded = (payload["messages"][-1]["images"][0] if ollama
+                   else payload["contents"][0]["parts"][1]["inlineData"]["data"])
+        with Image.open(BytesIO(base64.b64decode(encoded))) as image:
+            sent.append((request.url.host, image.size))
+        if ollama:
+            return httpx.Response(503)
+        text = json.dumps({"device": "laptop", "logo": "Apple", "text": "", "os": ""})
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        label = await chat_image.read_device_label(photo, client)
+    assert label.logo == "Apple"
+    assert sent == [("ollama.test", (768, 768)), ("generativelanguage.googleapis.com", (1280, 719))]
 
 
 @pytest.mark.asyncio

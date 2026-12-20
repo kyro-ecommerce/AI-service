@@ -5,12 +5,14 @@ import base64
 import binascii
 import logging
 import re
+from dataclasses import dataclass
 from io import BytesIO
 
 import httpx
 from PIL import Image, ImageEnhance, ImageOps
 from pydantic import BaseModel, Field
 
+from app.core import config
 from app.core.taxonomy import CATEGORY_NAMES, fold, product_category
 from app.schemas.conversation import ConversationState
 from app.schemas.product import Product
@@ -20,9 +22,22 @@ from app.services.catalog_variant import VARIANT_SNAPSHOT_KEY, variants_from_pro
 
 logger = logging.getLogger("ai-service.chat-image")
 MAX_BYTES = 2 * 1024 * 1024
+GEMINI_MAX_SIDE = 1280
 
 
-def prepare_image(encoded: str) -> str:
+@dataclass(frozen=True, repr=False)
+class PreparedImage:
+    primary: str
+    gemini_fallback: str | None = None
+
+
+def _gemini_image(canvas: Image.Image) -> str:
+    # Preserve small markings without enlarging small inputs or adding borders.
+    canvas.thumbnail((GEMINI_MAX_SIDE, GEMINI_MAX_SIDE), Image.Resampling.LANCZOS)
+    return encode_jpeg(canvas)
+
+
+def prepare_image(encoded: str) -> PreparedImage:
     if len(encoded) > 4 * ((MAX_BYTES + 2) // 3):
         raise ValueError("Ảnh vượt quá 2 MB.")
     try:
@@ -32,12 +47,16 @@ def prepare_image(encoded: str) -> str:
         with Image.open(BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as image:
             if max(image.size) > 2048 or getattr(image, "is_animated", False):
                 raise ValueError
-            # Keep the full label and its aspect ratio on a square vision input.
             rgba = ImageOps.exif_transpose(image).convert("RGBA")
             canvas = Image.new("RGB", rgba.size, "white")
             canvas.paste(rgba, mask=rgba.getchannel("A"))
+            if llm_client.configured_provider() == "gemini":
+                return PreparedImage(_gemini_image(canvas))
+            # Keep Ollama's square input. Build the fallback from the original
+            # pixels, never by upscaling the already padded 768px JPEG.
             square = ImageOps.pad(canvas, (768, 768), color="white")
-            return encode_jpeg(square)
+            fallback = _gemini_image(canvas) if config.OLLAMA_GEMINI_FALLBACK else None
+            return PreparedImage(encode_jpeg(square), fallback)
     except (binascii.Error, ValueError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("Hãy gửi ảnh tĩnh JPG, PNG hoặc WebP hợp lệ, tối đa 2048 px và 2 MB.") from exc
 
@@ -64,7 +83,7 @@ class VisionLabel(DeviceLabel):
 
 
 async def read_device_label(
-    encoded: str, client: httpx.AsyncClient | None, *, deadline: float | None = None,
+    encoded: PreparedImage | str, client: httpx.AsyncClient | None, *, deadline: float | None = None,
 ) -> DeviceLabel | None:
     provider = llm_client.configured_provider()
     if provider not in {"ollama", "gemini"}:
@@ -73,14 +92,21 @@ async def read_device_label(
     if deadline is None:
         deadline = llm_client.chat_deadline()
     route = llm_client.ChatRoute(provider, deadline)
+    photo = encoded if isinstance(encoded, PreparedImage) else PreparedImage(encoded)
+
+    async def send(selected: llm_client.Provider | None) -> VisionLabel:
+        frame = photo.gemini_fallback if selected == "gemini" and photo.gemini_fallback else photo.primary
+        return await request_vision_label(frame, client, selected)
+
     label = None
     try:
         # Both reads share one deadline. A failed retry must not erase the first read.
         async with asyncio.timeout_at(deadline):
-            label = await route.run(lambda selected: request_vision_label(encoded, client, selected))
+            label = await route.run(send)
             if route.provider == "ollama" and label.device in CATEGORY_NAMES and not label.logo.strip():
-                enhanced = await asyncio.to_thread(_increase_contrast, encoded)
-                retry = await route.run(lambda selected: request_vision_label(enhanced, client, selected))
+                enhanced = await asyncio.to_thread(_increase_contrast, photo.primary)
+                photo = PreparedImage(enhanced, photo.gemini_fallback)
+                retry = await route.run(send)
                 if retry.device in ("", label.device) and retry.logo.strip():
                     label.logo = retry.logo.strip()
     except (TimeoutError, httpx.HTTPError, ValueError, LookupError, TypeError, OSError) as exc:

@@ -635,7 +635,7 @@ async def prepare_turn(
     db,
     limit: int,
     http_client: httpx.AsyncClient | None,
-    image_base64: str | None = None,
+    image_base64: chat_image.PreparedImage | str | None = None,
 ) -> TurnPlan:
     deadline = chat_deadline()
     route = ChatRoute(llm_client.configured_provider(), deadline)
@@ -842,7 +842,7 @@ async def finish_turn(plan: TurnPlan, message: str, reply: str, *, user_id: int,
 async def process_turn(
     message: str, *, conversation_id: str | None, user_id: int, session_id: str | None,
     db=None, limit: int = 4, http_client: httpx.AsyncClient | None = None,
-    image_base64: str | None = None,
+    image_base64: chat_image.PreparedImage | str | None = None,
 ) -> ChatResponse:
     plan = await prepare_turn(
         message, conversation_id=conversation_id, user_id=user_id, session_id=session_id,
@@ -866,7 +866,7 @@ async def process_turn(
 async def stream_turn(
     message: str, *, conversation_id: str | None, user_id: int, session_id: str | None,
     db=None, limit: int = 4, http_client: httpx.AsyncClient | None = None,
-    image_base64: str | None = None,
+    image_base64: chat_image.PreparedImage | str | None = None,
 ) -> AsyncIterator[str]:
     import json
 
