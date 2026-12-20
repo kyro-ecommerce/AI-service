@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -22,9 +23,12 @@ from app.repositories import product_repository as prod_repo
 from app.repositories.product_repository import upsert_product
 from app.schemas.product import Product
 from app.services.backend_sync import CatalogServiceError, map_dto_to_product
+from app.services.catalog_variant import VARIANT_SNAPSHOT_KEY, variants_from_product
+from app.services.product_content import build_content_text
 from app.services.recommendation.caching import recommendation_response_cache
 
 logger = logging.getLogger("ai-service.catalog-bootstrap")
+PRICE_RECHECK_SECONDS = 15 * 60
 
 
 def _invalidate_caches() -> None:
@@ -138,9 +142,75 @@ def sync_backend_catalog(
     }
 
 
-def _run_startup_sync_once() -> dict[str, int]:
+def _refresh_prices(row: AIProduct, incoming: Product) -> bool:
+    """Patch prices only. An existing SKU must match by product, variant ID and code."""
+    if row.product_id != incoming.product_id or not row.is_active or row.source == "json-seed":
+        return False
+    if incoming.original_price is None or incoming.discounted_price is None:
+        return False
+    current = prod_repo.to_product_schema(row)
+    stored = variants_from_product(current)
+    prices = {(v.variant_id, v.sku): v for v in variants_from_product(incoming)}
+    if not stored or {(v.variant_id, v.sku) for v in stored} != prices.keys():
+        # Changes in SKU membership require a lifecycle event or a full sync.
+        return False
+
+    specs = current.specs or {}
+    rows = []
+    for variant, raw in zip(stored, specs[VARIANT_SNAPSHOT_KEY], strict=True):
+        quote = prices[variant.variant_id, variant.sku]
+        rows.append(dict(raw, price_vnd=quote.price_vnd, sale_price_vnd=quote.sale_price_vnd))
+    discount = incoming.discount_percent if incoming.discount_percent is not None else row.discount_percent
+    if (
+        rows == specs[VARIANT_SNAPSHOT_KEY]
+        and row.original_price == incoming.original_price
+        and row.discounted_price == incoming.discounted_price
+        and row.discount_percent == discount
+    ):
+        return False
+
+    row.original_price = incoming.original_price
+    row.discounted_price = incoming.discounted_price
+    row.discount_percent = discount
+    row.specs = {**specs, VARIANT_SNAPSHOT_KEY: rows}
+    # Search text contains prices, while semantic embeddings deliberately exclude them.
+    row.content_text = build_content_text(prod_repo.to_product_schema(row))
+    return True
+
+
+def _sync_prices_and_load_catalog() -> tuple[list[Product], int]:
+    # Direct SQL migrations can change prices without publishing product.updated.
+    # Fetch before taking locks, and leave concurrent event updates untouched.
+    started_at = datetime.now(timezone.utc)
+    products = fetch_all_backend_products()
+    by_id = {p.product_id: p for p in products}
+    changed = 0
     with SessionLocal() as db:
-        return sync_backend_catalog(db, only_missing=True)
+        existing = db.scalars(
+            select(AIProduct).where(
+                AIProduct.is_active.is_(True),
+                AIProduct.product_id.in_(by_id.keys()),
+                AIProduct.updated_at < started_at,
+            ).order_by(AIProduct.product_id).with_for_update()
+        )
+        for row in existing:
+            try:
+                changed += int(_refresh_prices(row, by_id[row.product_id]))
+            except ValueError:
+                logger.warning("Skipping invalid price snapshot for product %d", row.product_id)
+        if changed:
+            db.commit()
+            _invalidate_caches()
+    return products, changed
+
+
+def _run_startup_sync_once() -> dict[str, int]:
+    products, changed = _sync_prices_and_load_catalog()
+    with SessionLocal() as db:
+        summary = sync_backend_catalog(db, only_missing=True, products=products)
+    summary["updated"] += changed
+    summary["skipped_existing"] -= changed
+    return summary
 
 
 async def bootstrap_catalog_on_startup(
@@ -149,7 +219,7 @@ async def bootstrap_catalog_on_startup(
     initial_delay: float = 5.0,
     max_delay: float = 30.0,
 ) -> dict[str, int] | None:
-    """Sync missing catalog products in the background with bounded retries."""
+    """Refresh prices and add missing catalog products with bounded retries."""
     delay = initial_delay
     for attempt in range(1, max_attempts + 1):
         try:
@@ -179,3 +249,18 @@ async def bootstrap_catalog_on_startup(
             logger.exception("Unexpected error during catalog startup bootstrap")
             return None
     return None
+
+
+async def maintain_catalog_prices() -> None:
+    """Keep the normal event path fast and repair missed price events in the background."""
+    await bootstrap_catalog_on_startup()
+    while True:
+        await asyncio.sleep(PRICE_RECHECK_SECONDS)
+        try:
+            _, changed = await asyncio.to_thread(_sync_prices_and_load_catalog)
+            if changed:
+                logger.info("Reconciled SKU prices for %d products", changed)
+        except CatalogServiceError as exc:
+            logger.warning("Catalog price refresh deferred: %s", exc)
+        except Exception:
+            logger.exception("Catalog price refresh failed")

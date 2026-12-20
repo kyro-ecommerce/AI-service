@@ -57,6 +57,12 @@ starts Uvicorn without migrations/seeding and reuses its existing DB and `.env`.
 Check that override before recreating the container; the default Compose file
 alone is not equivalent to the local override.
 
+With `AUTO_BOOTSTRAP_CATALOG=true`, the AI service checks prices against the catalog
+at startup and every 15 minutes to catch changes made without a `product.updated` event.
+It matches product ID, variant ID and SKU before changing prices. A different set of
+variants requires a catalog lifecycle event or a full sync. Normal price changes
+continue to arrive through RabbitMQ.
+
 - Docs: `http://localhost:8000/docs`
 - Liveness/readiness: `/api/v1/ai/live`, `/api/v1/ai/ready`
 - Chat/SSE: `POST /api/v1/ai/chat`, `POST /api/v1/ai/chat/stream`

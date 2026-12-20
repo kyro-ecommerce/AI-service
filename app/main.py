@@ -13,7 +13,7 @@ from app.routes.health import router as health_router
 from app.routes.products import router as products_router
 from app.routes.recommendations import router as recommendations_router
 from app.routes.search import router as search_router
-from app.services.catalog_bootstrap import bootstrap_catalog_on_startup
+from app.services.catalog_bootstrap import maintain_catalog_prices
 from app.services.event_consumer import start_event_consumer_loop
 
 
@@ -43,7 +43,7 @@ async def lifespan(app: FastAPI):
     app.state.http_client = httpx.AsyncClient(timeout=15.0)
     warmup_task = asyncio.create_task(asyncio.to_thread(_warm_encoder)) if EMBEDDING_WARMUP else None
     bootstrap_task = (
-        asyncio.create_task(bootstrap_catalog_on_startup()) if AUTO_BOOTSTRAP_CATALOG else None
+        asyncio.create_task(maintain_catalog_prices()) if AUTO_BOOTSTRAP_CATALOG else None
     )
     yield
     if bootstrap_task is not None and not bootstrap_task.done():

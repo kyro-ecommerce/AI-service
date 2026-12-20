@@ -103,7 +103,9 @@ def apply_event(db, payload, routing_key):
             prior = known.get(str(variant_id))
             if not prior or stock_version > prior["stockVersion"]:
                 known[str(variant_id)] = {"stock": stock, "stockVersion": stock_version}
-                current = db.get(AIProduct, aggregate_id)
+                # Price reconciliation writes the same JSON column. Read it under
+                # the row lock so a concurrent stock delta cannot restore old prices.
+                current = db.get(AIProduct, aggregate_id, with_for_update=True)
                 if current is not None and not state.get("deleted"):
                     specs = dict(current.specs or {})
                     specs[VARIANT_SNAPSHOT_KEY] = merge_stock(specs.get(VARIANT_SNAPSHOT_KEY, []), known)
