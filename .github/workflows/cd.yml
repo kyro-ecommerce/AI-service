@@ -80,10 +80,12 @@ jobs:
           VPS_USER: ${{ secrets.VPS_USER }}
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" \
             GHCR_USERNAME="$GHCR_USERNAME" \
             GHCR_TOKEN="$GHCR_TOKEN" \
+            AI_IMAGE_TAG="$RELEASE_SHA" \
             'bash -s' <<'EOF'
           set -euo pipefail
 
@@ -94,19 +96,29 @@ jobs:
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
 
           cd "$HOME/apps/backend"
+          export AI_IMAGE_TAG
           COMPOSE_CMD=(docker compose -f compose.yml -f compose.prod.yml)
 
           "${COMPOSE_CMD[@]}" up -d --no-build --wait postgres redis rabbitmq
           "${COMPOSE_CMD[@]}" pull ai-service
+          expected=$(docker image inspect "ghcr.io/kyro-ecommerce/ai-service:${AI_IMAGE_TAG}" --format '{{.Id}}')
           # Check the effective production settings before replacing the running API.
+          # The SSH script itself uses stdin. Never pass the rest of it to Compose.
           "${COMPOSE_CMD[@]}" run --rm --no-deps -T ai-service python -c '
           from app.core import config
           from app.services.llm_client import configured_provider
           if configured_provider() != "gemini" or not config.GEMINI_MODEL.strip():
               raise SystemExit("Production chat requires Gemini with a configured key and model")
           print("Production chat provider: gemini")
-          '
+          ' </dev/null
           "${COMPOSE_CMD[@]}" up -d --no-build --no-deps --wait ai-service
+          container=$("${COMPOSE_CMD[@]}" ps -q ai-service)
+          actual=$(docker inspect --format '{{.Image}}' "$container")
+          if [[ "$actual" != "$expected" ]]; then
+            echo "AI service is not running the image built for ${AI_IMAGE_TAG}" >&2
+            exit 1
+          fi
+          echo "Verified running AI service image for ${AI_IMAGE_TAG}"
           docker image prune -f
           "${COMPOSE_CMD[@]}" ps ai-service
           EOF
