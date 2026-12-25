@@ -82,26 +82,30 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
-          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" \
-            GHCR_USERNAME="$GHCR_USERNAME" \
-            GHCR_TOKEN="$GHCR_TOKEN" \
-            AI_IMAGE_TAG="$RELEASE_SHA" \
-            'bash -s' <<'EOF'
+          # Send credentials on stdin, outside the SSH command line.
+          {
+            printf 'GHCR_TOKEN=%q\n' "$GHCR_TOKEN"
+            printf 'GHCR_USERNAME=%q\n' "$GHCR_USERNAME"
+            printf 'AI_IMAGE_TAG=%q\n' "$RELEASE_SHA"
+            cat <<'EOF'
           set -euo pipefail
 
           exec 9>/tmp/kyro-deploy.lock
           flock -w 300 9
-          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          # Keep registry credentials separate from the server's normal Docker config.
+          config_dir=$(sudo -n mktemp -d /run/kyro-cd.XXXXXXXX)
+          trap 'sudo -n rm -f "$config_dir/config.json" && sudo -n rmdir "$config_dir"' EXIT
+          DOCKER=(sudo -n env "AI_IMAGE_TAG=$AI_IMAGE_TAG" docker --config "$config_dir")
 
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+          printf '%s\n' "$GHCR_TOKEN" | "${DOCKER[@]}" login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+          unset GHCR_TOKEN
 
           cd "$HOME/apps/backend"
-          export AI_IMAGE_TAG
-          COMPOSE_CMD=(docker compose -f compose.yml -f compose.prod.yml)
+          COMPOSE_CMD=("${DOCKER[@]}" compose -f compose.yml -f compose.prod.yml)
 
           "${COMPOSE_CMD[@]}" up -d --no-build --wait postgres redis rabbitmq
           "${COMPOSE_CMD[@]}" pull ai-service
-          expected=$(docker image inspect "ghcr.io/kyro-ecommerce/ai-service:${AI_IMAGE_TAG}" --format '{{.Id}}')
+          expected=$("${DOCKER[@]}" image inspect "ghcr.io/kyro-ecommerce/ai-service:${AI_IMAGE_TAG}" --format '{{.Id}}')
           # Check the effective production settings before replacing the running API.
           # The SSH script itself uses stdin. Never pass the rest of it to Compose.
           "${COMPOSE_CMD[@]}" run --rm --no-deps -T ai-service python -c '
@@ -113,12 +117,13 @@ jobs:
           ' </dev/null
           "${COMPOSE_CMD[@]}" up -d --no-build --no-deps --wait ai-service
           container=$("${COMPOSE_CMD[@]}" ps -q ai-service)
-          actual=$(docker inspect --format '{{.Image}}' "$container")
+          actual=$("${DOCKER[@]}" inspect --format '{{.Image}}' "$container")
           if [[ "$actual" != "$expected" ]]; then
             echo "AI service is not running the image built for ${AI_IMAGE_TAG}" >&2
             exit 1
           fi
           echo "Verified running AI service image for ${AI_IMAGE_TAG}"
-          docker image prune -f
+          "${DOCKER[@]}" image prune -f
           "${COMPOSE_CMD[@]}" ps ai-service
           EOF
+          } | ssh -o BatchMode=yes -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" 'bash -se'
